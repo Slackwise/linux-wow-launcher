@@ -179,7 +179,7 @@ await Promise.resolve().then(async () => {
     const linkedAddon = `${temporary}/external-addon`;
     file(`${linkedAddon}/addon.lua`, 'external addon');
     const settingsLinks = [
-        [`${sourceCopy}/_classic_/Interface/AddOns/Linked`, linkedAddon],
+        [`${sourceCopy}/_classic_/Interface/AddOns/SlackHacks`, linkedAddon],
         [`${sourceCopy}/_classic_/Interface/AddOns/Test/linked.lua`, `${linkedAddon}/addon.lua`],
         [`${sourceCopy}/_classic_/WTF/broken`, `${temporary}/missing-settings`],
         [`${sourceCopy}/_forever_/Interface`, linkedAddon],
@@ -187,12 +187,24 @@ await Promise.resolve().then(async () => {
     ];
     for (const [link, target] of settingsLinks)
         Gio.File.new_for_path(link).make_symbolic_link(target, null);
+    file(`${sourceCopy}/_classic_/Interface/AddOns/Test/line\nbreak.lua`, 'newline filename');
+    GLib.mkdir_with_parents(`${sourceCopy}/_classic_/WTF/empty`, 0o700);
+    const copyRun = backend.run.bind(backend);
+    backend.run = async (argv, options) => {
+        if (argv[0] === 'cp')
+            throw new Error('Cannot read symbolic link Interface/AddOns/SlackHacks');
+        return copyRun(argv, options);
+    };
     const copyPlan = await backend.copyWowInstall(sourceCopy);
+    backend.run = copyRun;
     assert(!GLib.file_test(sourceCopy, GLib.FileTest.IS_SYMLINK) && text(`${sourceCopy}/Data/data.bin`) === 'shared game data' &&
         text(`${copyPlan.destination}/_classic_/Interface/AddOns/Test/addon.lua`) === 'addon',
     'Copy must retain the source and include shared data, editions and addons');
     assert(text(`${copyPlan.destination}/_classic_/WTF/Config.wtf`) === 'settings',
         'Regular WTF settings must still be copied');
+    assert(text(`${copyPlan.destination}/_classic_/Interface/AddOns/Test/line\nbreak.lua`) === 'newline filename' &&
+        GLib.file_test(`${copyPlan.destination}/_classic_/WTF/empty`, GLib.FileTest.IS_DIR),
+    'Streaming copies must preserve unusual filenames and empty directories');
     for (const [link] of settingsLinks) {
         const copied = `${copyPlan.destination}${link.slice(sourceCopy.length)}`;
         assert(!exists(copied) && !GLib.file_test(copied, GLib.FileTest.IS_SYMLINK) &&
@@ -206,7 +218,7 @@ await Promise.resolve().then(async () => {
     await backend.deleteWowFiles('forever', copyPlan.destination);
     assert(exists(`${sourceCopy}/Data/data.bin`), 'Deleting the copy must preserve the Windows source');
     backend.run = async argv => {
-        if (argv[0] === 'cp') {
+        if (argv[0] === 'bash') {
             file(`${argv.at(-1)}/partial`, 'partial copy');
             throw new Error('simulated copy failure');
         }
@@ -217,17 +229,16 @@ await Promise.resolve().then(async () => {
     assert(exists(`${sourceCopy}/Data/data.bin`) &&
         !backend.children(`${ROOT}/games`).some(name => name.includes('.staging-')),
     'Interrupted copies must clean their staging directory without modifying the source');
-    backend.run = async argv => {
-        if (argv.includes('-delete'))
-            throw new Error('simulated settings-link cleanup failure');
-        return realRun(argv);
-    };
-    await rejects(() => backend.copyWowInstall(sourceCopy), 'simulated settings-link cleanup failure');
-    backend.run = realRun;
+    const findProgram = backend.findProgram.bind(backend);
+    const failingFind = `${temporary}/failing-find`;
+    file(failingFind, `#!/bin/sh\nif [ "$1" = "." ]; then echo 'simulated listing failure' >&2; exit 1; fi\nexec '${findProgram('find')}' "$@"\n`);
+    await realRun(['chmod', '755', failingFind]);
+    backend.findProgram = name => name === 'find' ? failingFind : findProgram(name);
+    await rejects(() => backend.copyWowInstall(sourceCopy), 'simulated listing failure');
+    backend.findProgram = findProgram;
     assert(!exists(`${ROOT}/games/World of Warcraft`) &&
-        !backend.children(`${ROOT}/games`).some(name => name.includes('.staging-')) &&
-        GLib.file_test(settingsLinks[0][0], GLib.FileTest.IS_SYMLINK),
-    'Failed link cleanup must not publish an installation or modify the source');
+        !backend.children(`${ROOT}/games`).some(name => name.includes('.staging-')),
+    'A failed file listing must fail the whole pipeline and clean up the partial copy');
     Gio.File.new_for_path(`${sourceCopy}/Data/linked`).make_symbolic_link(`${temporary}/outside-volume`, null);
     await rejects(() => backend.copyWowInstall(sourceCopy), 'contains symbolic links');
     assert(exists(`${sourceCopy}/Data/data.bin`) && !exists(`${ROOT}/games/World of Warcraft`),

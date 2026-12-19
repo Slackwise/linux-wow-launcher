@@ -408,7 +408,7 @@ export class Launcher {
     children(folder) {
         if (!directory(folder))
             return [];
-        const enumerator = Gio.File.new_for_path(folder).enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+        const enumerator = Gio.File.new_for_path(folder).enumerate_children('standard::name', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
         const names = [];
         try {
             let info;
@@ -820,16 +820,17 @@ export class Launcher {
 
     async copyWowTree(plan, staging, rootKind, find = null) {
         try {
-            await this.run(['cp', '-a', '--reflink=auto', '--', plan.source, staging]);
-            const install = this.describeWowInstall(staging, 'Copied install', rootKind);
             if (find) {
-                const folders = new Set([staging, ...Object.values(install.clients).map(executable => GLib.path_get_dirname(executable))]);
-                for (const folder of folders) {
-                    for (const name of this.children(folder).filter(name => /^(Interface|WTF)$/i.test(name)))
-                        await this.run([find, path(folder, name), '-type', 'l', '-delete']);
-                }
+                GLib.mkdir_with_parents(staging, 0o700);
+                // A nonrecursive file list prevents tar from reading skipped symlink targets.
+                await this.run(['bash', '-o', 'pipefail', '-c',
+                    '"$1" . -type l -prune -o -print0 | tar --create --sparse --no-recursion --null --files-from=- | tar --extract --no-same-owner --directory="$2"',
+                    'wow-copy', find, staging], {cwd: plan.source});
                 await this.checkWowCopyLinks(staging, find);
+            } else {
+                await this.run(['cp', '-a', '--reflink=auto', '--', plan.source, staging]);
             }
+            this.describeWowInstall(staging, 'Copied install', rootKind);
             await this.run(['mv', '-T', '--no-clobber', '--', staging, plan.destination]);
             if (exists(staging))
                 throw new Error('The destination appeared during the copy; the source is unchanged.');

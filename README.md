@@ -301,9 +301,12 @@ shared Data, settings and addons into managed storage without moving or deleting
 the source. The copy needs enough free space and is never merged with an
 existing destination. Afterwards, use Battle.net's **Locate Game** if required.
 Symlinks in `Interface` and `WTF` (including links to those directories) are
-omitted without following their targets or changing the source. Regular settings
+excluded before copying, without reading or following their targets or changing the source. Regular settings
 and addons are still copied. Symlinks elsewhere in the install block copying,
 so the copied game cannot silently depend on its original files.
+Failed copies delete their partial staging directory and leave the source
+untouched; retries start over rather than resuming. A forced termination may
+leave an unused staging directory.
 `lsblk` is required for drive detection; read-only mounting also requires
 `udisksctl` and `findmnt`; safe copying requires `find` (findutils). If drive
 tools are unavailable, mount the drive manually and use **Browse**. The app
