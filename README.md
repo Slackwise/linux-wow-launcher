@@ -85,10 +85,13 @@ working unprivileged namespaces; locked-down container environments may not work
 The GTK interface follows GNOME's preferences layout: grouped, rounded lists
 with symbolic icons, contextual action menus, and a persistent progress area.
 It uses the current GTK theme, including dark and high-contrast themes, without
-requiring libadwaita. The window scrolls as more clients or update notices appear.
+requiring libadwaita. The resizable window has no maximize button and scrolls
+as more clients or update notices appear.
 
 Application rows use original icons extracted from user-installed Windows
-games and apps, including Battle.net's Proton-generated artwork. Icons and their
+games and apps, including Battle.net's Proton-generated artwork. A local
+`shortcut-icons/wow-classic-battlenet.png`, when present, overrides the
+Classic executable icon. Icons and their
 index are retained in `shortcut-icons/` under the launcher's user-local data
 directory and reused offline. Selecting a client, installing an app, or choosing
 **Recreate desktop icons** refreshes the cache. Unavailable artwork uses a
@@ -113,6 +116,15 @@ symbolic fallback; no vendor artwork is downloaded or bundled with the app.
    extracts the Windows NSIS installer and its `$PLUGINSDIR/app-64.7z` payload.
    It runs the resulting Windows Archon executable through the same Proton prefix.
 
+The Battle.net button changes from **Install** to **Launch** once the launcher
+is detected. When Battle.net or its Agent is running in this launcher's prefix,
+the button offers **Force Stop**, with confirmation; this can interrupt downloads
+and updates but does not stop WoW. Both install and launch actions, along with
+reset and reinstall, remain available in the adjacent menu; **Launch** is
+disabled until Battle.net is installed and stopped.
+Closing the launcher during an operation asks for confirmation because the
+operation may be interrupted or left incomplete.
+
 Application-menu icons directly launch Battle.net, detected WoW editions and Archon
 through Proton, and installed CurseForge versions in their selected mode,
 without first opening the launcher window. Use **Application menu >
@@ -134,25 +146,34 @@ requires confirmation, terminates only matching game processes owned by your
 user, and can lose unsaved progress or settings. Battle.net and other games
 are not stopped. Process identity is rechecked before sending the stop signal.
 
-Copying or selecting WoW files does not register them in Battle.net's install
-database. In Battle.net, select the corresponding game and use **Locate Game**,
-choosing the complete `World of Warcraft` folder containing `.build.info` and
-`Data`, not `_retail_` or `_forever_`. For a managed copy in the default data
-directory, the launcher exposes that complete folder at
-`C:\Program Files (x86)\World of Warcraft` in the Proton prefix, so choose it
-in Battle.net's **Locate Game** picker. The bridge is refreshed when a client is
-selected and before Battle.net starts. It replaces only the launcher's existing
-per-edition symlinks, and only when the full game root contains `Data` and
-`.build.info`; unexpected files are preserved and reported rather than removed.
-When editions are in separate roots, they cannot share this single Battle.net
-install location; use one complete shared WoW folder.
+For a complete shared WoW install, the launcher exposes the folder containing
+`.build.info`, `.product.db` and `Data` at
+`C:\Program Files (x86)\World of Warcraft` in the Proton prefix. The bridge is
+refreshed when a client is selected and before Battle.net starts. It replaces
+only the launcher's existing per-edition symlinks, and only when the full game
+root is present; unexpected files are preserved and reported rather than
+removed. When editions are in separate roots, they cannot share this single
+Battle.net install location; use one complete shared WoW folder.
+
+Before Battle.net starts, the launcher copies the installed WoW product records
+from the shared install's `.product.db` into Battle.net Agent's
+`ProgramData/Battle.net/Agent/product.db`, preserving other registered
+products. This avoids relying on Battle.net's **Locate Game** flow, which can
+reject an otherwise complete install with error 2800. The original Agent
+database is backed up under
+`~/.local/share/linux-wow-launcher/backups/battlenet/` before any change. The
+launcher only updates this file when no Battle.net or Agent process in its
+Proton prefix is running. If it reports that Battle.net or Agent is still active, fully exit
+them (including the tray/Agent process) and launch Battle.net from this app
+again. The game files and their `.product.db` are not modified.
+
 Battle.net stores preferences in
 `prefix/drive_c/users/steamuser/AppData/Roaming/Battle.net/Battle.net.config`,
-but game registration is kept separately in
-`prefix/drive_c/ProgramData/Battle.net/Agent/product.db`. The app does not edit
-that internal database; **Locate Game** lets Battle.net register and verify the files.
+while game registration is kept separately in
+`prefix/drive_c/ProgramData/Battle.net/Agent/product.db`.
 Battle.net uses its Proton-generated icon when available, and WoW shortcuts use
-icons extracted from their selected executables. If an icon cannot be read, a
+icons extracted from their selected executables, except for the optional local
+Classic artwork override described above. If an icon cannot be read, a
 generic icon is used and recreation reports the problem.
 These are standard `.desktop` entries, not
 files copied to the physical desktop (GNOME desktop-icon support is optional).

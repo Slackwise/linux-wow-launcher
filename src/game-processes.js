@@ -94,6 +94,96 @@ export class GameProcesses {
         return result;
     }
 
+    inspectPrefix(pid, prefixIdentity, names = null, roots = null) {
+        if (!Number.isInteger(pid) || pid <= 0 || pid > 2147483647)
+            throw new Error('Invalid process ID.');
+        const folder = path(this.proc, String(pid));
+        try {
+            const owner = Gio.File.new_for_path(folder)
+                .query_info('unix::uid', Gio.FileQueryInfoFlags.NONE, null).get_attribute_uint32('unix::uid');
+            if (owner !== this.uid)
+                return null;
+            const command = contents(path(folder, 'cmdline')).split('\0')[0];
+            const name = GLib.path_get_basename(command.replace(/\\/g, '/')).toLowerCase() || 'unknown process';
+            if (names && !names.has(name))
+                return null;
+            const environment = contents(path(folder, 'environ')).split('\0');
+            const processPrefix = environment.find(entry => entry.startsWith('WINEPREFIX='))
+                ?.slice('WINEPREFIX='.length);
+            if (!processPrefix || identity(processPrefix) !== prefixIdentity)
+                return null;
+            if (roots) {
+                const root = roots.get(name);
+                if (!root)
+                    return null;
+                const rootIdentity = identity(root);
+                const windows = command.match(/^([a-z]):[\\/](.*)$/i);
+                const executable = windows ?
+                    path(processPrefix, 'dosdevices', `${windows[1].toLowerCase()}:`, windows[2].replace(/\\/g, '/')) :
+                    GLib.path_is_absolute(command) ? command : path(folder, 'cwd', command);
+                let directory = GLib.path_get_dirname(executable);
+                let inside = false;
+                while (true) {
+                    if (identity(directory) === rootIdentity) {
+                        inside = true;
+                        break;
+                    }
+                    const parent = GLib.path_get_dirname(directory);
+                    if (parent === directory)
+                        break;
+                    directory = parent;
+                }
+                if (!inside)
+                    return null;
+            }
+            const stat = contents(path(folder, 'stat'));
+            const fields = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/);
+            if (!/^\d+$/.test(fields[19]))
+                throw new Error(`Could not read the start time of process ${pid}.`);
+            if (fields[0] === 'Z')
+                return null;
+            return {pid, name, startTime: fields[19]};
+        } catch (error) {
+            if (vanished(error))
+                return null;
+            throw error;
+        }
+    }
+
+    scanPrefix(prefix, names = null, roots = null) {
+        const prefixIdentity = identity(prefix);
+        const processes = [];
+        const enumerator = Gio.File.new_for_path(this.proc).enumerate_children('standard::name',
+            Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+        try {
+            let info;
+            while ((info = enumerator.next_file(null))) {
+                const name = info.get_name();
+                if (!/^[1-9]\d*$/.test(name))
+                    continue;
+                const process = this.inspectPrefix(Number(name), prefixIdentity, names, roots);
+                if (process)
+                    processes.push(process);
+            }
+        } finally {
+            enumerator.close(null);
+        }
+        return processes;
+    }
+
+    async stopPrefix(prefix, names, processes, run, roots = null) {
+        const prefixIdentity = identity(prefix);
+        let stopped = 0;
+        for (const process of processes) {
+            const current = this.inspectPrefix(process.pid, prefixIdentity, names, roots);
+            if (!current || current.startTime !== process.startTime || current.name !== process.name)
+                continue;
+            await run(['kill', '-KILL', String(process.pid)]);
+            stopped++;
+        }
+        return stopped;
+    }
+
     async stop(executable, processes, run) {
         const name = GLib.path_get_basename(executable).toLowerCase();
         const directory = identity(GLib.path_get_dirname(executable));

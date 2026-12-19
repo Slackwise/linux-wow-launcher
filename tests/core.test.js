@@ -12,6 +12,7 @@ const {CurseForge} = await import('../src/curseforge.js');
 const {extractWindowsIcon} = await import('../src/windows-icons.js');
 const {missingRuntimePackages, validateAptRuntimePlan} = await import('../src/battlenet-runtime.js');
 const {GameProcesses} = await import('../src/game-processes.js');
+const {mergeBattleNetProductDatabases} = await import('../src/battlenet-registration.js');
 
 function assert(condition, message) {
     if (!condition)
@@ -41,6 +42,78 @@ async function rejects(operation, expected) {
 function file(filename, contents = '') {
     GLib.mkdir_with_parents(GLib.path_get_dirname(filename), 0o700);
     GLib.file_set_contents(filename, contents);
+}
+
+function bytes(...values) {
+    const size = values.reduce((total, value) => total + value.length, 0);
+    const result = new Uint8Array(size);
+    let offset = 0;
+    for (const value of values) {
+        result.set(value, offset);
+        offset += value.length;
+    }
+    return result;
+}
+
+function protobufVarint(value) {
+    const encoded = [];
+    while (value > 0x7f) {
+        encoded.push((value & 0x7f) | 0x80);
+        value = Math.floor(value / 128);
+    }
+    encoded.push(value);
+    return new Uint8Array(encoded);
+}
+
+function protobufBytes(number, value) {
+    return bytes(protobufVarint(number * 8 + 2), protobufVarint(value.length), value);
+}
+
+function protobufString(number, value) {
+    return protobufBytes(number, new TextEncoder().encode(value));
+}
+
+function productRecord(product, folder, installPath = 'D:/WoW') {
+    const settings = bytes(protobufString(1, installPath), protobufString(13, folder));
+    return bytes(protobufString(1, product), protobufString(2, product),
+        protobufBytes(3, settings), protobufString(6, 'wow'));
+}
+
+function productDatabase(...records) {
+    return bytes(...records.map(record => protobufBytes(1, record)));
+}
+
+function databaseProductCodes(database) {
+    const readVarint = (value, start) => {
+        let result = 0;
+        let shift = 0;
+        let offset = start;
+        while (offset < value.length) {
+            const byte = value[offset++];
+            result |= (byte & 0x7f) << shift;
+            if (!(byte & 0x80))
+                return [result, offset];
+            shift += 7;
+        }
+        throw new Error('Invalid test database.');
+    };
+    const readFields = value => {
+        const fields = [];
+        let offset = 0;
+        while (offset < value.length) {
+            const [tag, afterTag] = readVarint(value, offset);
+            offset = afterTag;
+            if ((tag & 7) !== 2)
+                throw new Error('Invalid test database field.');
+            const [length, afterLength] = readVarint(value, offset);
+            offset = afterLength;
+            fields.push({number: tag >> 3, value: value.slice(offset, offset + length)});
+            offset += length;
+        }
+        return fields;
+    };
+    return readFields(database).filter(field => field.number === 1)
+        .map(field => new TextDecoder().decode(readFields(field.value).find(inner => inner.number === 2).value));
 }
 
 function iconExecutable(color, is64 = false) {
@@ -294,6 +367,32 @@ await Promise.resolve().then(async () => {
     assert(detectedGames.get('wow')?.map(process => process.pid).join() === '101' &&
         detectedGames.get('forever')?.map(process => process.pid).join() === '102',
     'Detection must match the game directory and Wine path, not just Wow.exe names or zombie processes');
+    assert(processes.scanPrefix(backend.prefix).map(process => process.pid).join() === '101,102,103',
+        'Battle.net registry changes must wait until every process in the selected Wine prefix exits');
+    processFixture(106, 'C:\\ProgramData\\Battle.net\\Agent.exe', temporary);
+    assert(processes.scanPrefix(backend.prefix, new Set(['agent.exe'])).map(process => process.pid).join() === '106',
+        'The targeted Battle.net guard must detect Agent processes without scanning unrelated environments');
+    const drive = `${backend.prefix}/drive_c`;
+    GLib.mkdir_with_parents(`${drive}/ProgramData/Battle.net/Agent/Agent.1`, 0o700);
+    GLib.mkdir_with_parents(`${drive}/Program Files (x86)/Battle.net`, 0o700);
+    GLib.mkdir_with_parents(`${drive}/Other`, 0o700);
+    Gio.File.new_for_path(`${backend.prefix}/dosdevices/c:`).make_symbolic_link('../drive_c', null);
+    Gio.File.new_for_path(`${backend.prefix}/pfx`).make_symbolic_link('.', null);
+    processFixture(107, 'C:\\ProgramData\\Battle.net\\Agent\\Agent.1\\Agent.exe', temporary);
+    processFixture(108, 'C:\\Program Files (x86)\\Battle.net\\Battle.net.exe', temporary);
+    processFixture(109, 'C:\\Other\\Agent.exe', temporary);
+    file(`${proc}/107/environ`, `WINEPREFIX=${backend.prefix}/pfx/\0`);
+    backend.gameProcesses = processes;
+    const detectedBattleNet = backend.runningBattleNet();
+    assert(detectedBattleNet.map(process => process.pid).join() === '107,108',
+        'Battle.net detection must follow the UMU pfx alias and exclude unrelated Agent.exe processes');
+    const battleStops = [];
+    backend.run = async argv => battleStops.push(argv);
+    processFixture(107, 'C:\\ProgramData\\Battle.net\\Agent\\Agent.1\\Agent.exe', temporary, '200');
+    await backend.stopBattleNet(detectedBattleNet);
+    assert(battleStops.length === 1 && battleStops[0].join(' ') === 'kill -KILL 108',
+        'Force stopping Battle.net must recheck process identity and never stop a reused PID');
+    backend.run = Launcher.prototype.run;
     const stopped = [];
     await processes.stop(wow, detectedGames.get('wow'), async argv => stopped.push(argv));
     assert(stopped.length === 1 && stopped[0].join(' ') === 'kill -KILL 101',
@@ -382,9 +481,44 @@ await Promise.resolve().then(async () => {
         Gio.FileType.DIRECTORY && Gio.File.new_for_path(`${sharedBridge}/_retail_`).query_file_type(
             Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null) === Gio.FileType.SYMBOLIC_LINK,
     'Rolling back a shared-root bridge must restore the previous edition links');
+    const unknownAgentField = protobufString(99, 'unknown');
+    const originalAgentDatabase = productDatabase(
+        productRecord('agent', '', ''),
+        productRecord('bna', '', ''),
+    );
+    const agentDatabase = bytes(originalAgentDatabase, unknownAgentField);
+    const gameDatabase = productDatabase(
+        productRecord('wow', '_retail_'),
+        productRecord('wowf', '_forever_'),
+        productRecord('wow_classic', '_classic_'),
+    );
+    const registration = mergeBattleNetProductDatabases(agentDatabase, gameDatabase,
+        ['_retail_', '_forever_'], 'C:/Program Files (x86)/World of Warcraft');
+    assert(registration.changedProducts.join() === 'wow,wowf' &&
+        databaseProductCodes(registration.bytes).join() === 'agent,bna,wow,wowf',
+    'Only installed WoW editions should be merged into the existing Agent registry');
+    assert(new TextDecoder().decode(registration.bytes).includes('C:/Program Files (x86)/World of Warcraft') &&
+        new TextDecoder().decode(registration.bytes).includes('unknown'),
+    'Registered paths must be rewritten to the Battle.net C: location without discarding unknown records');
+    assert(mergeBattleNetProductDatabases(registration.bytes, gameDatabase,
+        ['_retail_', '_forever_'], 'C:/Program Files (x86)/World of Warcraft').changedProducts.length === 0,
+    'Battle.net registry synchronization must be idempotent');
+    throws(() => mergeBattleNetProductDatabases(agentDatabase,
+        productDatabase(productRecord('wow', '_retail_'), productRecord('wow', '_retail_')),
+        ['_retail_'], 'C:/Program Files (x86)/World of Warcraft'),
+    'Duplicate');
+
     shared.executable = kind => kind === 'battlenet' ? '/fixture/Battle.net.exe' : null;
     shared.ensureBattleNetRuntime = async () => {};
+    shared.gameProcesses.scanPrefix = () => [];
+    file(`${sharedRoot}/.product.db`, gameDatabase);
+    const agentDatabasePath = `${shared.prefix}/drive_c/ProgramData/Battle.net/Agent/product.db`;
+    file(agentDatabasePath, agentDatabase);
+    const originalDatabaseMode = Gio.File.new_for_path(agentDatabasePath)
+        .query_info('unix::mode', Gio.FileQueryInfoFlags.NONE, null).get_attribute_uint32('unix::mode');
     shared.prepareLaunch = async executable => {
+        assert(databaseProductCodes(GLib.file_get_contents(agentDatabasePath)[1]).join() === 'agent,bna,wow,wowf',
+            'Battle.net must start only after its Agent registry has the shared install records');
         assert(executable === '/fixture/Battle.net.exe' &&
             Gio.File.new_for_path(sharedBridge).query_info(
                 'standard::symlink-target', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null)
@@ -393,6 +527,21 @@ await Promise.resolve().then(async () => {
         return {argv: [executable], options: {}};
     };
     await shared.prepareKind('battlenet');
+    const backupDirectory = `${ROOT}/backups/battlenet`;
+    const backupName = shared.children(backupDirectory)[0];
+    assert(backupName?.startsWith('product.db-') &&
+        GLib.file_get_contents(`${backupDirectory}/${backupName}`)[1].every((byte, index) => byte === agentDatabase[index]),
+    'Battle.net registry changes must retain a byte-for-byte backup before replacing the database');
+    assert(Gio.File.new_for_path(agentDatabasePath).query_info('unix::mode', Gio.FileQueryInfoFlags.NONE, null)
+        .get_attribute_uint32('unix::mode') === originalDatabaseMode,
+    'Atomic Battle.net registry replacement must preserve its file permissions');
+    await rejects(() => mergeBattleNetProductDatabases(agentDatabase, new Uint8Array([0x0a, 0xff]),
+        ['_retail_'], 'C:/Program Files (x86)/World of Warcraft'), 'Truncated');
+    file(agentDatabasePath, agentDatabase);
+    shared.gameProcesses.scanPrefix = () => [{name: 'agent.exe'}];
+    await rejects(() => shared.prepareKind('battlenet'), 'still running');
+    assert(GLib.file_get_contents(agentDatabasePath)[1].every((byte, index) => byte === agentDatabase[index]),
+        'A live Battle.net prefix must not have its Agent registry changed');
     const unsafe = new Launcher();
     unsafe.prefix = `${temporary}/unsafe-prefix`;
     const unsafeBridge = `${unsafe.prefix}/drive_c/Program Files (x86)/World of Warcraft`;
@@ -462,7 +611,7 @@ await Promise.resolve().then(async () => {
     const [, launchedBytes] = GLib.file_get_contents(launched);
     assert(new TextDecoder().decode(launchedBytes) === '--launch', 'Desktop must invoke the direct launch mode');
     const managedRoot = `${backend.prefix}/drive_c/Program Files (x86)/World of Warcraft`;
-    for (const [folder, executable] of [['_Classic_Era_', 'WowClassic.exe'], ['_classic_anniversary_', 'WowClassic.exe'],
+    for (const [folder, executable] of [['_classic_', 'WowClassic.exe'], ['_Classic_Era_', 'WowClassic.exe'], ['_classic_anniversary_', 'WowClassic.exe'],
         ['_retail_ptr_', 'WowT.exe'], ['_classic_beta_', 'WowClassicB.exe'], ['_future_', 'Wow.exe']])
         file(`${managedRoot}/${folder}/${executable}`, iconExecutable(0x0000ffff));
     const variants = backend.wowVariants();
@@ -484,6 +633,17 @@ await Promise.resolve().then(async () => {
     assert(classicIcon?.endsWith('.png') && GdkPixbuf.Pixbuf.new_from_file(classicIcon).get_width() === 4 &&
         new Launcher().cachedIcon('wow-classic_era') === classicIcon,
     'Detected Classic client artwork must be extracted, cached, and retained across launcher instances');
+    const originalClassic = new Launcher().cachedIcon('wow-classic');
+    GdkPixbuf.Pixbuf.new_from_file(wowIcon).savev(`${ROOT}/shortcut-icons/wow-classic-battlenet.png`, 'png', [], []);
+    backend.shortcuts();
+    const customClassic = new Launcher().cachedIcon('wow-classic');
+    assert(customClassic !== originalClassic && customClassic.endsWith(wowIcon.slice(-16)) &&
+        readIcon(`${temporary}/data/applications/${APP_ID}.wow-classic.desktop`) === customClassic,
+    'Local Battle.net Classic artwork must override the executable icon for the Classic shortcut');
+    new Launcher().shortcuts();
+    assert(new Launcher().cachedIcon('wow-classic') === customClassic &&
+        new Launcher().cachedIcon('wow-classic_era') === classicIcon,
+    'The Classic artwork override must survive shortcut recreation without changing other editions');
     assert(!exists(ptrShortcut), 'Previously created PTR shortcuts must be removed when hidden by default');
     const staleLauncher = new Launcher();
     backend.setShowTestClients(true);

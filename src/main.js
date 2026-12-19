@@ -39,6 +39,8 @@ const interactiveAreas = [];
 const running = new Set();
 let runningGames = new Map();
 let gameDetectionError = '';
+let runningBattleNet = [];
+let battleNetDetectionError = '';
 const pendingBackgroundMessages = [];
 let drivers;
 let checkingUpdates = false;
@@ -67,6 +69,8 @@ let restoringTestClients = false;
 let curseforgeDropdown;
 let curseforgeLaunchButton;
 let curseforgeModes = [];
+let battleNetButton;
+let quitConfirmation = false;
 
 function report(message) {
     print(message);
@@ -130,7 +134,7 @@ function confirmPackages(packageName, detail = 'Only this missing package and it
 }
 
 async function confirmMaintenance(title, detail, label) {
-    if (running.size || runningGames.size)
+    if (running.size || runningGames.size || runningBattleNet.length)
         throw new Error('Close launched Windows applications before maintenance.');
     const accepted = await confirm(title, `${detail}\n\nClose Battle.net, WoW, Archon and any other launcher using these files before continuing.`, label);
     if (!accepted)
@@ -177,6 +181,15 @@ function refresh() {
     }
     for (const control of controls)
         control.set_sensitive(!preview && !processing);
+    const battleNetInstalled = Boolean(launcher.battleNetExe());
+    if (battleNetButton) {
+        setButtonLabel(battleNetButton, runningBattleNet.length ? 'Force Stop' : battleNetInstalled ? 'Launch' : 'Install');
+        battleNetButton.set_sensitive(!preview && !processing && !battleNetDetectionError);
+        if (runningBattleNet.length)
+            battleNetButton.add_css_class('destructive-action');
+        else
+            battleNetButton.remove_css_class('destructive-action');
+    }
     for (const group of variantGroups) {
         updateGameButton(group.button, group.kinds[group.dropdown.get_selected()]);
         group.button.set_sensitive(!preview && !processing && !gameDetectionError && group.kinds.length > 0);
@@ -186,14 +199,20 @@ function refresh() {
         curseforgeLaunchButton.set_sensitive(!preview && !processing && Boolean(mode && launcher.curseforge.executable(mode)));
     }
     for (const [action, kind] of maintenanceActions)
-        action.set_enabled(!preview && !processing && !running.size && !runningGames.size && (!kind || Boolean(launcher.executable(kind))));
+        action.set_enabled(!preview && !processing && !running.size && !runningGames.size &&
+            !runningBattleNet.length && (!kind || Boolean(launcher.executable(kind))));
     for (const action of itemActions)
         action.set_enabled(!preview && !processing);
+    app.lookup_action('launch-battlenet')?.set_enabled(
+        !preview && !processing && !battleNetDetectionError && !runningBattleNet.length && battleNetInstalled);
     checkUpdatesAction?.set_enabled(!busy && !checkingUpdates);
     launcherUpdateButton?.set_sensitive(!preview && !busy && !checkingUpdates && Boolean(launcherCheck?.updateAvailable));
-    protonUpdateButton?.set_sensitive(!preview && !busy && !running.size && !runningGames.size && !checkingUpdates && Boolean(protonCheck?.updateAvailable));
-    umuUpdateButton?.set_sensitive(!preview && !busy && !running.size && !runningGames.size && !checkingUpdates && Boolean(umuCheck?.updateAvailable));
-    driverUpdateButton?.set_sensitive(!preview && !busy && !running.size && !runningGames.size && !checkingUpdates && Boolean(driverCheck?.plan));
+    protonUpdateButton?.set_sensitive(!preview && !busy && !running.size && !runningGames.size &&
+        !runningBattleNet.length && !checkingUpdates && Boolean(protonCheck?.updateAvailable));
+    umuUpdateButton?.set_sensitive(!preview && !busy && !running.size && !runningGames.size &&
+        !runningBattleNet.length && !checkingUpdates && Boolean(umuCheck?.updateAvailable));
+    driverUpdateButton?.set_sensitive(!preview && !busy && !running.size && !runningGames.size &&
+        !runningBattleNet.length && !checkingUpdates && Boolean(driverCheck?.plan));
     updateApplicationImages();
 }
 
@@ -244,6 +263,16 @@ function checkRunningGames() {
             reportBackground(`Could not detect running games: ${error.message}`);
         }
         gameDetectionError = error.message;
+    }
+    try {
+        runningBattleNet = launcher.runningBattleNet();
+        battleNetDetectionError = '';
+    } catch (error) {
+        if (battleNetDetectionError !== error.message) {
+            console.error(error.message);
+            reportBackground(`Could not detect Battle.net processes: ${error.message}`);
+        }
+        battleNetDetectionError = error.message;
     }
     refresh();
 }
@@ -548,6 +577,23 @@ async function gameAction(kind) {
         return;
     }
     await launch(kind);
+}
+
+async function battleNetAction() {
+    const processes = launcher.runningBattleNet();
+    if (processes.length) {
+        if (await confirm('Force stop Battle.net?',
+            'Battle.net and its Agent processes in this launcher’s Proton prefix will be terminated immediately. Downloads or updates may be interrupted. Games will not be stopped.', 'Force Stop'))
+            await launcher.stopBattleNet(processes);
+        else
+            report('Force stop cancelled. No processes were stopped.');
+        checkRunningGames();
+        return;
+    }
+    if (launcher.battleNetExe())
+        await launch('battlenet');
+    else
+        await launcher.installBattleNet();
 }
 
 function chooseGameSetup(kind) {
@@ -884,6 +930,8 @@ function menus() {
         section.append(label, `app.${name}`);
     };
     const battleNet = new Gio.Menu();
+    add(battleNet, 'install-battlenet', 'Install Battle.net', () => launcher.installBattleNet(), null, false);
+    add(battleNet, 'launch-battlenet', 'Launch Battle.net', () => launch('battlenet'), null, false);
     add(battleNet, 'reset-battlenet', 'Reset Battle.net configs and state...', async () => {
         if (await confirmMaintenance('Reset Battle.net?',
             'Permanently wipe Battle.net login state, settings, caches, Agent state and Battle.net-specific registry keys in the managed prefix. Keep launcher binaries, WoW files and WoW settings.', 'Reset'))
@@ -958,6 +1006,10 @@ function menuButton(model, tooltip, icon = 'view-more-symbolic') {
     widget.add_css_class('flat');
     widget.update_property([Gtk.AccessibleProperty.LABEL], [tooltip]);
     return widget;
+}
+
+function withoutMaximize(layout) {
+    return layout.split(':').map(side => side.split(',').filter(button => button !== 'maximize').join(',')).join(':');
 }
 
 function preferencesGroup(title, description) {
@@ -1159,6 +1211,10 @@ app.connect('activate', () => {
     window.set_icon_name(launcherIconName());
     const menuModels = menus();
     const header = new Gtk.HeaderBar();
+    const gtkSettings = Gtk.Settings.get_for_display(window.get_display());
+    const updateDecorationLayout = () => header.set_decoration_layout(withoutMaximize(gtkSettings.gtk_decoration_layout));
+    gtkSettings.connect('notify::gtk-decoration-layout', updateDecorationLayout);
+    updateDecorationLayout();
     const applicationMenu = menuButton(menuModels.application, 'Application menu', 'open-menu-symbolic');
     interactiveAreas.push(applicationMenu);
     header.pack_end(applicationMenu);
@@ -1170,8 +1226,8 @@ app.connect('activate', () => {
     const battleNetSection = preferencesGroup('Battle.net', 'Install and manage Blizzard games with Proton-CachyOS.');
     const {row: battleNetRow, actions: battleNetActions} = actionRow('Battle.net Launcher',
         'Sign in, install games, and manage updates.', 'applications-internet-symbolic', 'battlenet');
-    battleNetActions.append(button('Install', () => launcher.installBattleNet()));
-    battleNetActions.append(button('Launch', () => launch('battlenet'), 'battlenet'));
+    battleNetButton = button('Install', battleNetAction);
+    battleNetActions.append(battleNetButton);
     const battleNetMenu = menuButton(menuModels.battleNet, 'Battle.net actions');
     battleNetActions.append(battleNetMenu);
     battleNetSection.list.append(battleNetRow);
@@ -1279,9 +1335,19 @@ app.connect('activate', () => {
     window.set_child(layout);
     window.connect('close-request', () => {
         if (busy) {
-            report('Wait for setup to finish before closing the window.');
+            if (!quitConfirmation) {
+                quitConfirmation = true;
+                confirm('Quit during an operation?',
+                    'The current operation may be interrupted or left incomplete. Running Windows applications are not intentionally stopped.', 'Quit')
+                    .then(accepted => {
+                        quitConfirmation = false;
+                        if (accepted)
+                            app.quit();
+                    });
+            }
             return true;
         }
+        app.quit();
         return false;
     });
     refresh();
@@ -1305,6 +1371,9 @@ app.connect('activate', () => {
             const monitor = window.get_display().get_monitor_at_surface(window.get_surface());
             const [, naturalHeight] = box.measure(Gtk.Orientation.VERTICAL, scroll.get_width());
             print(`Window sizing: width=${window.get_width()}, content=${naturalHeight}, viewport=${adjustment.get_page_size()}, total=${adjustment.get_upper()}, monitor=${monitor?.get_geometry().height ?? 0}`);
+            if (!window.get_resizable() || header.get_decoration_layout() !== withoutMaximize(gtkSettings.gtk_decoration_layout) ||
+                withoutMaximize('close,maximize:minimize,maximize') !== 'close:minimize')
+                throw new Error('The window must remain resizable without a maximize button on either side.');
             if (externalSection.heading.get_first_child().get_first_child().get_label() !== 'External Apps' ||
                 externalBox.get_first_child() !== curseforgeRow || curseforgeRow.get_next_sibling() !== archonRow)
                 throw new Error('External Apps must group CurseForge above Archon.');
@@ -1313,7 +1382,7 @@ app.connect('activate', () => {
                     !section.list.get_show_separators() || section.list.get_row_at_index(0).get_activatable())
                     throw new Error('Preferences lists must separate rows and leave keyboard focus to their controls.');
             }
-            for (const name of ['reset-battlenet', 'reinstall-battlenet', 'select-wow', 'select-forever',
+            for (const name of ['install-battlenet', 'launch-battlenet', 'reset-battlenet', 'reinstall-battlenet', 'select-wow', 'select-forever',
                 'backup-wow', 'restore-wow', 'delete-wow', 'backup-forever', 'restore-forever', 'delete-forever',
                 'locate-curseforge', 'recreate-shortcuts', 'uninstall', 'check-updates']) {
                 if (!app.lookup_action(name))
@@ -1332,7 +1401,7 @@ app.connect('activate', () => {
                 return actions;
             };
             for (const [widget, expected, parent] of [
-                [battleNetMenu, ['reset-battlenet', 'reinstall-battlenet'], battleNetRow],
+                [battleNetMenu, ['install-battlenet', 'launch-battlenet', 'reset-battlenet', 'reinstall-battlenet'], battleNetRow],
                 [gameMenus.wow, ['select-wow', 'backup-wow', 'restore-wow', 'delete-wow'], gameRows.wow],
                 [gameMenus.forever, ['select-forever', 'backup-forever', 'restore-forever', 'delete-forever'], gameRows.forever],
                 [curseforgeMenu, ['locate-curseforge'], curseforgeRow],
@@ -1347,6 +1416,21 @@ app.connect('activate', () => {
                 widget.popdown();
             }
             if (!preview) {
+                const originalBattleNetExe = launcher.battleNetExe;
+                launcher.battleNetExe = () => null;
+                refresh();
+                if (battleNetActions.get_first_child() !== battleNetButton ||
+                    battleNetButton.get_next_sibling() !== battleNetMenu ||
+                    buttonLabel(battleNetButton) !== 'Install' || !battleNetButton.get_sensitive() ||
+                    !app.lookup_action('install-battlenet').get_enabled() || app.lookup_action('launch-battlenet').get_enabled())
+                    throw new Error('Missing Battle.net must show an enabled Install button and disable menu Launch.');
+                launcher.battleNetExe = () => '/fixture/Battle.net.exe';
+                refresh();
+                if (buttonLabel(battleNetButton) !== 'Launch' || !battleNetButton.get_sensitive() ||
+                    !app.lookup_action('install-battlenet').get_enabled() || !app.lookup_action('launch-battlenet').get_enabled())
+                    throw new Error('Installed Battle.net must show an enabled Launch button and both menu actions.');
+                launcher.battleNetExe = originalBattleNetExe;
+                refresh();
                 const originalExecutable = launcher.executable;
                 launcher.executable = kind => kind === 'wow' ? '/fixture/Wow.exe' : originalExecutable.call(launcher, kind);
                 refresh();
@@ -1382,7 +1466,7 @@ app.connect('activate', () => {
                     throw new Error('Production WoW editions are not grouped correctly.');
                 const originalCachedIcon = launcher.cachedIcon;
                 const iconFile = Gio.File.new_for_uri(import.meta.url).get_parent().get_parent()
-                    .get_child('data').get_child(`${APP_ID}.png`).get_path();
+                    .get_child('data').get_child(`${APP_ID}.svg`).get_path();
                 try {
                     launcher.cachedIcon = kind => kind === 'wow' || kind === 'wow-classic_anniversary' ? iconFile : null;
                     refresh();
@@ -1463,7 +1547,10 @@ app.connect('activate', () => {
                 const originalMount = launcher.windowsDrives.mountReadOnly;
                 const originalRunningGames = launcher.runningGames;
                 const originalStopGame = launcher.stopGame;
+                const originalRunningBattleNet = launcher.runningBattleNet;
+                const originalStopBattleNet = launcher.stopBattleNet;
                 const previousRunningGames = runningGames;
+                const previousRunningBattleNet = runningBattleNet;
                 const candidate = {root: '/fixture/World of Warcraft', label: 'Windows fixture',
                     clients: {wow: '/fixture/World of Warcraft/_retail_/Wow.exe'}};
                 let volumeChecks = 0;
@@ -1488,6 +1575,42 @@ app.connect('activate', () => {
                 const checkPicker = async () => {
                     try {
                         await idle();
+                        const originalBattleNetExe = launcher.battleNetExe;
+                        const originalInstallBattleNet = launcher.installBattleNet;
+                        const originalBattleNetPrepare = launcher.prepareKind;
+                        let battleNetInstalled = false;
+                        let installs = 0;
+                        let launches = 0;
+                        try {
+                            launcher.battleNetExe = () => battleNetInstalled ? '/fixture/Battle.net.exe' : null;
+                            launcher.installBattleNet = async () => { installs++; battleNetInstalled = true; };
+                            launcher.prepareKind = async kind => {
+                                if (kind !== 'battlenet')
+                                    throw new Error('Wrong launch target.');
+                                launches++;
+                                throw new Error('simulated Battle.net launch');
+                            };
+                            refresh();
+                            battleNetButton.emit('clicked');
+                            await idle();
+                            if (installs !== 1 || buttonLabel(battleNetButton) !== 'Launch')
+                                throw new Error('Battle.net primary Install must install and switch to Launch.');
+                            battleNetButton.emit('clicked');
+                            await idle();
+                            if (launches !== 1)
+                                throw new Error('Battle.net primary Launch must launch the installed application.');
+                            app.lookup_action('install-battlenet').activate(null);
+                            await idle();
+                            app.lookup_action('launch-battlenet').activate(null);
+                            await idle();
+                            if (installs !== 2 || launches !== 2)
+                                throw new Error('Battle.net menu actions must dispatch install and launch.');
+                        } finally {
+                            launcher.battleNetExe = originalBattleNetExe;
+                            launcher.installBattleNet = originalInstallBattleNet;
+                            launcher.prepareKind = originalBattleNetPrepare;
+                            refresh();
+                        }
                         let finishOperation;
                         const task = perform(() => new Promise(resolve => { finishOperation = resolve; }), 'Test operation');
                         if (progress.get_opacity() !== 1 || !progressTimer || status.get_label() !== 'Test operation...' ||
@@ -1496,6 +1619,36 @@ app.connect('activate', () => {
                             maintenanceActions.some(([action]) => action.get_enabled()) ||
                             itemActions.some(action => action.get_enabled()) || checkUpdatesAction.get_enabled())
                             throw new Error('Processing must show progress and disable every interactive area.');
+                        window.emit('close-request');
+                        await idle();
+                        const quitWindows = Gtk.Window.get_toplevels();
+                        const quitDialog = Array.from({length: quitWindows.get_n_items()}, (_, index) => quitWindows.get_item(index))
+                            .find(item => item instanceof Gtk.MessageDialog && item.text === 'Quit during an operation?');
+                        if (!quitDialog)
+                            throw new Error('Closing during an operation must offer a quit confirmation.');
+                        quitDialog.response(Gtk.ResponseType.CANCEL);
+                        await idle();
+                        if (!window.get_visible() || !busy)
+                            throw new Error('Cancelling quit must keep the active operation and window open.');
+                        const originalQuit = app.quit;
+                        let quitRequested = false;
+                        try {
+                            app.quit = () => { quitRequested = true; };
+                            window.emit('close-request');
+                            await idle();
+                            const confirmations = Gtk.Window.get_toplevels();
+                            const acceptedQuit = Array.from({length: confirmations.get_n_items()}, (_, index) =>
+                                confirmations.get_item(index))
+                                .find(item => item instanceof Gtk.MessageDialog && item.text === 'Quit during an operation?');
+                            if (!acceptedQuit)
+                                throw new Error('Quit confirmation did not reopen.');
+                            acceptedQuit.response(Gtk.ResponseType.ACCEPT);
+                            await idle();
+                            if (!quitRequested)
+                                throw new Error('Confirming quit must terminate the launcher even during an operation.');
+                        } finally {
+                            app.quit = originalQuit;
+                        }
                         let overlapping = false;
                         await perform(() => { overlapping = true; });
                         if (overlapping)
@@ -1524,6 +1677,34 @@ app.connect('activate', () => {
                             return Array.from({length: windows.get_n_items()}, (_, index) => windows.get_item(index))
                                 .find(item => item instanceof Gtk.MessageDialog && item.text === text);
                         };
+                        let battleNetProcesses = [{pid: 202, name: 'battle.net.exe', startTime: '100'}];
+                        let battleNetStops = 0;
+                        launcher.runningBattleNet = () => battleNetProcesses;
+                        launcher.stopBattleNet = async processes => {
+                            if (processes[0].pid !== 202)
+                                throw new Error('Force stop selected the wrong Battle.net process.');
+                            battleNetStops++;
+                            battleNetProcesses = [];
+                        };
+                        checkRunningGames();
+                        if (buttonLabel(battleNetButton) !== 'Force Stop' ||
+                            !battleNetButton.has_css_class('destructive-action') ||
+                            app.lookup_action('launch-battlenet').get_enabled())
+                            throw new Error('Running Battle.net must show Force Stop and disable menu Launch.');
+                        const cancelledBattleStop = battleNetAction();
+                        await idle();
+                        messageDialog('Force stop Battle.net?').response(Gtk.ResponseType.CANCEL);
+                        await cancelledBattleStop;
+                        if (battleNetStops || buttonLabel(battleNetButton) !== 'Force Stop')
+                            throw new Error('Cancelling Battle.net force stop must leave it running.');
+                        const acceptedBattleStop = battleNetAction();
+                        await idle();
+                        messageDialog('Force stop Battle.net?').response(Gtk.ResponseType.ACCEPT);
+                        await acceptedBattleStop;
+                        if (battleNetStops !== 1 || battleNetButton.has_css_class('destructive-action'))
+                            throw new Error('Confirmed Battle.net force stop must restore the normal button.');
+                        launcher.runningBattleNet = originalRunningBattleNet;
+                        launcher.stopBattleNet = originalStopBattleNet;
                         checkRunningGames();
                         const retailButton = launchControls.find(([, kind]) => kind === 'wow')[0];
                         const foreverButton = launchControls.find(([, kind]) => kind === 'forever')[0];
@@ -1568,6 +1749,9 @@ app.connect('activate', () => {
                         launcher.runningGames = originalRunningGames;
                         launcher.stopGame = originalStopGame;
                         runningGames = previousRunningGames;
+                        launcher.runningBattleNet = originalRunningBattleNet;
+                        launcher.stopBattleNet = originalStopBattleNet;
+                        runningBattleNet = previousRunningBattleNet;
                         refresh();
                         await perform(async () => { throw new Error('simulated operation failure'); }, 'Test failure');
                         if (progress.get_opacity() !== 0 || !applicationMenu.get_sensitive() ||
@@ -1670,6 +1854,9 @@ app.connect('activate', () => {
                         launcher.runningGames = originalRunningGames;
                         launcher.stopGame = originalStopGame;
                         runningGames = previousRunningGames;
+                        launcher.runningBattleNet = originalRunningBattleNet;
+                        launcher.stopBattleNet = originalStopBattleNet;
+                        runningBattleNet = previousRunningBattleNet;
                     }
                 };
                 checkPicker().then(() => {

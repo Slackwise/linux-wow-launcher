@@ -8,6 +8,7 @@ import {SelfUpdate} from './self-update.js';
 import {WindowsDrives} from './windows-drives.js';
 import {extractWindowsIcon} from './windows-icons.js';
 import {GameProcesses} from './game-processes.js';
+import {mergeBattleNetProductDatabases} from './battlenet-registration.js';
 
 export const APP_ID = 'io.github.Slackwise.LinuxWoWLauncher';
 export const ROOT = GLib.build_filenamev([GLib.get_user_data_dir(), 'linux-wow-launcher']);
@@ -16,6 +17,7 @@ const path = (...parts) => GLib.build_filenamev(parts);
 export const exists = filename => GLib.file_test(filename, GLib.FileTest.EXISTS);
 const directory = filename => GLib.file_test(filename, GLib.FileTest.IS_DIR);
 const editionFolder = name => /^_[a-z0-9][a-z0-9_]*_$/i.test(name);
+const BATTLE_NET_PROCESSES = new Set(['agent.exe', 'battle.net.exe', 'battle.net launcher.exe']);
 
 function editionKind(folder) {
     if (!editionFolder(folder))
@@ -586,8 +588,89 @@ export class Launcher {
         if (kind === 'battlenet' && executable) {
             this.configureArchon();
             await this.ensureBattleNetRuntime();
+            const registration = this.registerBattleNetGames();
+            if (registration) {
+                const products = registration.products.map(product =>
+                    product === 'wow' ? 'Retail' : product === 'wowf' ? 'Forever' : product);
+                this.report(`Registered ${products.join(', ')} with Battle.net. Backup saved to ${registration.backup}.`);
+            }
         }
         return this.prepareLaunch(executable);
+    }
+
+    registerBattleNetGames() {
+        const root = path(this.prefix, 'drive_c', 'Program Files (x86)', 'World of Warcraft');
+        if (!exists(path(root, '.build.info')) || !exists(path(root, '.product.db')) || !directory(path(root, 'Data')))
+            return null;
+        const editions = this.children(root).filter(name => editionFolder(name) &&
+            this.findWowExe(path(root, name)));
+        if (!editions.length)
+            return null;
+        const agentDatabase = path(this.prefix, 'drive_c', 'ProgramData', 'Battle.net', 'Agent', 'product.db');
+        if (!exists(agentDatabase))
+            return null;
+        const [, agentBytes] = GLib.file_get_contents(agentDatabase);
+        const [, gameBytes] = GLib.file_get_contents(path(root, '.product.db'));
+        const installPath = 'C:/Program Files (x86)/World of Warcraft';
+        const merged = mergeBattleNetProductDatabases(agentBytes, gameBytes, editions, installPath);
+        if (!merged.changedProducts.length)
+            return null;
+
+        const processes = this.runningBattleNet();
+        if (processes.length) {
+            const names = [...new Set(processes.map(process => process.name))].join(', ');
+            throw new Error(`Battle.net game registration was not changed because this Proton prefix is still running (${names}). Fully exit Battle.net and its Agent, then launch Battle.net again from Linux WoW Launcher.`);
+        }
+
+        const backups = path(ROOT, 'backups', 'battlenet');
+        if (GLib.file_test(path(ROOT, 'backups'), GLib.FileTest.IS_SYMLINK) ||
+            GLib.file_test(backups, GLib.FileTest.IS_SYMLINK))
+            throw new Error('Battle.net registry backup directory must not be a symlink.');
+        GLib.mkdir_with_parents(backups, 0o700);
+        const backup = path(backups, `product.db-${GLib.get_real_time()}-${GLib.uuid_string_random()}.bak`);
+        const databaseFile = Gio.File.new_for_path(agentDatabase);
+        if (databaseFile.query_file_type(Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null) !== Gio.FileType.REGULAR)
+            throw new Error('Battle.net Agent product.db is not a regular file; it was not changed.');
+        try {
+            databaseFile.copy(Gio.File.new_for_path(backup), Gio.FileCopyFlags.NONE, null, null);
+        } catch (error) {
+            throw new Error(`Could not back up Battle.net's game registry; it was not changed: ${error.message}`);
+        }
+        try {
+            const [, backupBytes] = GLib.file_get_contents(backup);
+            if (backupBytes.length !== agentBytes.length ||
+                !backupBytes.every((byte, index) => byte === agentBytes[index]))
+                throw new Error('The saved backup did not match the original database.');
+            const activeProcesses = this.runningBattleNet();
+            if (activeProcesses.length)
+                throw new Error('The Battle.net Proton prefix became active before the database could be updated.');
+            const [replaced] = databaseFile.replace_contents(merged.bytes, null, false, Gio.FileCreateFlags.NONE, null);
+            if (!replaced)
+                throw new Error('The atomic replacement did not complete.');
+        } catch (error) {
+            throw new Error(`Could not update Battle.net's game registry. Its previous copy is backed up at ${backup}: ${error.message}`);
+        }
+        return {backup, products: merged.changedProducts};
+    }
+
+    runningBattleNet() {
+        if (!directory(this.prefix))
+            return [];
+        return this.gameProcesses.scanPrefix(this.prefix, BATTLE_NET_PROCESSES, this.battleNetProcessRoots());
+    }
+
+    battleNetProcessRoots() {
+        const drive = path(this.prefix, 'drive_c');
+        const launcher = path(drive, 'Program Files (x86)', 'Battle.net');
+        return new Map([['agent.exe', path(drive, 'ProgramData', 'Battle.net', 'Agent')],
+            ['battle.net.exe', launcher], ['battle.net launcher.exe', launcher]]);
+    }
+
+    async stopBattleNet(processes) {
+        const stopped = await this.gameProcesses.stopPrefix(this.prefix, BATTLE_NET_PROCESSES,
+            processes, argv => this.run(argv), this.battleNetProcessRoots());
+        this.report(stopped ? 'Battle.net and its Agent were force stopped.' :
+            'Battle.net already exited or changed; no processes were stopped.');
     }
 
     runningGames() {
@@ -1406,15 +1489,21 @@ export class Launcher {
             if (isWowKind(kind) || kind === 'archon' || kind === 'curseforge-windows' ||
                 (kind === 'battlenet' && shortcutIcon === 'applications-internet')) {
                 try {
-                    const bytes = extractWindowsIcon(executable);
-                    if (!bytes)
-                        throw new Error('No Windows icon resource found');
-                    const loader = GdkPixbuf.PixbufLoader.new_with_type('ico');
-                    loader.write(bytes);
-                    loader.close();
-                    const pixbuf = loader.get_pixbuf();
-                    if (!pixbuf)
-                        throw new Error('Windows icon could not be decoded');
+                    const classicIcon = path(ROOT, 'shortcut-icons', 'wow-classic-battlenet.png');
+                    let pixbuf;
+                    if (kind === 'wow-classic' && exists(classicIcon)) {
+                        pixbuf = GdkPixbuf.Pixbuf.new_from_file(classicIcon);
+                    } else {
+                        const bytes = extractWindowsIcon(executable);
+                        if (!bytes)
+                            throw new Error('No Windows icon resource found');
+                        const loader = GdkPixbuf.PixbufLoader.new_with_type('ico');
+                        loader.write(bytes);
+                        loader.close();
+                        pixbuf = loader.get_pixbuf();
+                        if (!pixbuf)
+                            throw new Error('Windows icon could not be decoded');
+                    }
                     shortcutIcon = this.cacheIcon(kind, pixbuf);
                 } catch (error) {
                     const message = `${label}: ${error.message}`;
