@@ -854,6 +854,73 @@ export class Launcher {
         }
     }
 
+    umuRuntimeRoot() {
+        const override = GLib.getenv('UMU_FOLDERS_PATH');
+        const flatpak = GLib.getenv('container') === 'flatpak';
+        const base = override !== null ? override : flatpak ?
+            (GLib.getenv('HOST_XDG_DATA_HOME') || path(GLib.get_home_dir(), '.local', 'share')) :
+            GLib.get_user_data_dir();
+        if (!base || !GLib.path_is_absolute(base))
+            throw new Error('UMU runtime location must be an absolute path.');
+        return path(base, 'umu');
+    }
+
+    uninstallTargets(removeData, removeRuntime) {
+        const data = GLib.get_user_data_dir();
+        const applications = path(data, 'applications');
+        const config = path(GLib.get_user_config_dir(), 'linux-wow-launcher');
+        const dataTargets = [];
+        if (removeData) {
+            dataTargets.push(...['proton', 'umu', 'prefix', 'games', 'backups', 'proton.json', 'archon.json']
+                .map(name => path(ROOT, name)));
+            dataTargets.push(...this.children(ROOT)
+                .filter(name => /^\.umu-(?:staging|backup)-[0-9a-f-]{36}$/.test(name))
+                .map(name => path(ROOT, name)));
+            dataTargets.push(path(config, 'settings.json'), path(config, 'update-schedule.json'));
+        }
+        if (removeRuntime)
+            dataTargets.push(...['steamrt2', 'steamrt3', 'steamrt4', 'steamrt4-arm64']
+                .map(name => path(this.umuRuntimeRoot(), name)));
+        const appTargets = [
+            ...['', '.battlenet', '.wow', '.forever', '.archon'].map(suffix => path(applications, `${APP_ID}${suffix}.desktop`)),
+            path(data, 'icons', 'hicolor', 'scalable', 'apps', `${APP_ID}.svg`),
+            this.bin,
+            path(ROOT, 'app'),
+        ];
+        return {dataTargets, appTargets};
+    }
+
+    uninstallMounts() {
+        const [, bytes] = GLib.file_get_contents('/proc/self/mountinfo');
+        return new TextDecoder().decode(bytes).split('\n').filter(Boolean).map(line => {
+            const mount = line.split(' ')[4];
+            if (!mount)
+                throw new Error('Cannot inspect mounted filesystems safely.');
+            return mount.replace(/\\([0-7]{3})/g, (_match, octal) => String.fromCharCode(parseInt(octal, 8)));
+        });
+    }
+
+    async uninstall(removeData, removeRuntime) {
+        const config = path(GLib.get_user_config_dir(), 'linux-wow-launcher');
+        if (GLib.file_test(ROOT, GLib.FileTest.IS_SYMLINK) ||
+            (removeData && GLib.file_test(config, GLib.FileTest.IS_SYMLINK)) ||
+            (removeRuntime && GLib.file_test(this.umuRuntimeRoot(), GLib.FileTest.IS_SYMLINK)))
+            throw new Error('Refusing to uninstall through a symlinked launcher data, configuration or UMU runtime directory.');
+        const {dataTargets, appTargets} = this.uninstallTargets(removeData, removeRuntime);
+        const mounts = this.uninstallMounts();
+        for (const target of [...dataTargets, ...appTargets]) {
+            if (directory(target) && !GLib.file_test(target, GLib.FileTest.IS_SYMLINK)) {
+                const resolved = await this.realPath(target);
+                if (mounts.some(mount => mount === resolved || mount.startsWith(`${resolved}/`)))
+                    throw new Error(`Refusing to remove ${target}: it contains a mounted filesystem. Unmount it first.`);
+            }
+        }
+        this.report('Removing the selected launcher files...');
+        if (dataTargets.length)
+            await this.run(['rm', '-rf', '--one-file-system', '--', ...dataTargets]);
+        await this.run(['rm', '-rf', '--one-file-system', '--', ...appTargets]);
+    }
+
     recreateShortcuts() {
         installLauncherDesktop(this.bin);
         this.shortcuts();

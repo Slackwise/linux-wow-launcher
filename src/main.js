@@ -1,7 +1,7 @@
 import Gtk from 'gi://Gtk?version=4.0';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import {APP_ID, Launcher, startProcess, finishProcess} from './core.js';
+import {APP_ID, ROOT, Launcher, startProcess, finishProcess} from './core.js';
 import {DriverUpdates} from './drivers.js';
 import {notificationPreview, publishUpdateNotifications} from './notifications.js';
 import {UpdateSchedule} from './update-schedule.js';
@@ -91,7 +91,8 @@ function refresh() {
     for (const control of controls)
         control.set_sensitive(!preview && !busy);
     for (const [action, kind] of maintenanceActions)
-        action.set_enabled(!preview && !busy && !running.size && (!kind || Boolean(launcher.executable(kind))));
+        action.set_enabled(!preview && !busy && !running.size &&
+            (action.get_name() !== 'uninstall' || !checkingUpdates) && (!kind || Boolean(launcher.executable(kind))));
     checkUpdatesAction?.set_enabled(!busy && !checkingUpdates);
     protonUpdateButton?.set_sensitive(!preview && !busy && !running.size && !checkingUpdates && Boolean(protonCheck?.updateAvailable));
     umuUpdateButton?.set_sensitive(!preview && !busy && !running.size && !checkingUpdates && Boolean(umuCheck?.updateAvailable));
@@ -228,7 +229,7 @@ async function checkUpdates() {
 
 function checkScheduledUpdates() {
     try {
-        if (!checkingUpdates && updateSchedule.claim()) {
+        if (!busy && !checkingUpdates && updateSchedule.claim()) {
             checkUpdates().catch(error => {
                 console.error(error.message);
                 report(`Update check failed: ${error.message}`);
@@ -470,6 +471,53 @@ async function restoreSettings(kind) {
         await launcher.restoreWowSettings(kind, backup);
 }
 
+async function uninstall() {
+    const dialog = new Gtk.MessageDialog({
+        transient_for: window, modal: true, message_type: Gtk.MessageType.WARNING,
+        text: 'Uninstall Linux WoW Launcher?',
+        secondary_text: 'Remove the app and its shortcuts, or also permanently delete its managed Proton, UMU, Battle.net, Archon, game files, backups and settings. External game folders and system packages are kept.',
+    });
+    dialog.add_button('Cancel', Gtk.ResponseType.CANCEL);
+    dialog.add_button('Remove app only', 1);
+    dialog.add_button('Remove app and data', 2);
+    dialog.set_default_response(Gtk.ResponseType.CANCEL);
+    const choice = await new Promise(resolve => {
+        dialog.connect('response', (_dialog, response) => {
+            dialog.destroy();
+            resolve(response);
+        });
+        dialog.present();
+    });
+    if (choice !== 1 && choice !== 2) {
+        report('Cancelled. No files were changed.');
+        return;
+    }
+    const runtime = launcher.umuRuntimeRoot();
+    const removeRuntime = await confirm('Also remove the shared UMU runtime cache?',
+        `Runtime directories under: ${runtime}\n\nOther launchers may use these Steam runtimes and may need to download them again. UMU compatibility tools are kept. Choose Cancel to keep the runtimes.`, 'Remove shared cache');
+    const removeData = choice === 2;
+    const scope = removeData ?
+        `Permanently delete launcher-managed Proton, UMU, the Wine prefix, Battle.net, Archon, games and backups under:\n${ROOT}\n\nLauncher settings under ${GLib.get_user_config_dir()}/linux-wow-launcher will also be deleted. This includes moved WoW installs and their settings/addons. Old-location symlinks to those installs will no longer work.` :
+        `Keep launcher data, games and backups under:\n${ROOT}\n\nKeep launcher settings under ${GLib.get_user_config_dir()}/linux-wow-launcher.`;
+    if (!await confirmMaintenance('Confirm uninstall',
+        `${scope}\n\n${removeRuntime ? `Also permanently remove the shared UMU Steam runtime directories under: ${runtime}` : 'Keep the shared UMU runtime cache.'}\n\nThe app, its command and desktop shortcuts will be removed. External game folders and system packages are not removed.`, 'Uninstall'))
+        return;
+    await launcher.uninstall(removeData, removeRuntime);
+    const completed = new Gtk.MessageDialog({
+        transient_for: window, modal: true, message_type: Gtk.MessageType.INFO,
+        text: 'Linux WoW Launcher was uninstalled.',
+        secondary_text: 'The application will now close.', buttons: Gtk.ButtonsType.CLOSE,
+    });
+    await new Promise(resolve => {
+        completed.connect('response', () => {
+            completed.destroy();
+            resolve();
+        });
+        completed.present();
+    });
+    app.quit();
+}
+
 function utilitiesMenu() {
     const menu = new Gio.Menu();
     const add = (section, name, label, operation, kind) => {
@@ -509,6 +557,9 @@ function utilitiesMenu() {
     const shortcuts = new Gio.Menu();
     add(shortcuts, 'recreate-shortcuts', 'Recreate desktop icons', () => launcher.recreateShortcuts());
     menu.append_section('Shortcuts', shortcuts);
+    const application = new Gio.Menu();
+    add(application, 'uninstall', 'Uninstall Linux WoW Launcher...', uninstall);
+    menu.append_section('Application', application);
     const updates = new Gio.Menu();
     checkUpdatesAction = new Gio.SimpleAction({name: 'check-updates'});
     checkUpdatesAction.connect('activate', () => {
@@ -656,7 +707,7 @@ app.connect('activate', () => {
         GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
             if (!window.get_visible())
                 throw new Error('GTK window did not open.');
-            for (const name of ['reset-battlenet', 'reinstall-battlenet', 'locate-wow', 'backup-wow', 'restore-wow', 'delete-wow', 'recreate-shortcuts', 'check-updates']) {
+            for (const name of ['reset-battlenet', 'reinstall-battlenet', 'locate-wow', 'backup-wow', 'restore-wow', 'delete-wow', 'recreate-shortcuts', 'uninstall', 'check-updates']) {
                 if (!app.lookup_action(name))
                     throw new Error(`Utility action is missing: ${name}`);
             }
@@ -674,6 +725,13 @@ app.connect('activate', () => {
                 showProtonCheck({...fixture.proton, updateAvailable: false});
                 if (protonNotice.bar.get_visible())
                     throw new Error('Up-to-date Proton should not show an update notice.');
+                app.lookup_action('uninstall').activate(null);
+                const windows = Gtk.Window.get_toplevels();
+                const uninstallDialog = Array.from({length: windows.get_n_items()}, (_, index) => windows.get_item(index))
+                    .find(item => item instanceof Gtk.MessageDialog && item.text === 'Uninstall Linux WoW Launcher?');
+                if (!uninstallDialog)
+                    throw new Error('Uninstall confirmation did not open.');
+                uninstallDialog.response(Gtk.ResponseType.CANCEL);
             } else {
                 if (protonNotice.bar.get_visible() !== Boolean(preview.protonError || preview.proton.updateAvailable))
                     throw new Error('Unexpected Proton preview notice visibility.');
@@ -683,6 +741,8 @@ app.connect('activate', () => {
                     throw new Error('Preview update actions must be disabled.');
                 if (!preview.driver?.plan && driverUpdateButton.get_visible())
                     throw new Error('Advisory-only previews must not show a driver update action.');
+                if (app.lookup_action('uninstall').get_enabled())
+                    throw new Error('Preview mode must disable uninstall.');
             }
             print('GTK window, utility menu and update notices verified.');
             app.quit();

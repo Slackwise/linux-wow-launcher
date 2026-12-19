@@ -165,6 +165,17 @@ The ellipsis menu provides:
   Install the game again using Battle.net.
 - **Recreate desktop icons:** recreates the launcher and installed-client entries
   and the original icon artwork; missing clients have their stale entries removed.
+- **Uninstall Linux WoW Launcher:** choose app-only removal or full removal of
+  the launcher's managed Proton, UMU, Wine prefix, Battle.net, Archon, game files,
+  backups and settings. The app, command, desktop entries and icon are removed
+  in both cases. Full removal permanently deletes moved WoW installs, including
+  their settings and addons; old-location symlinks to them become broken.
+  External game folders and system packages are never removed. The shared UMU
+  runtime cache can be removed separately after an additional prompt; other
+  launchers may need to download it again. Only UMU's known Steam runtime
+  directories are removed; its shared compatibility tools are kept. Mounted
+  filesystems inside removal targets must be unmounted first. Unrecognized
+  top-level files in the launcher data directory are preserved.
 
 Maintenance actions are unavailable while this launcher has Windows applications
 running. Close applications launched by Steam, Faugus or other tools yourself
@@ -205,7 +216,7 @@ are redistributed in this project's releases.
 - Moved games and settings backups: `games/` and `backups/` inside the app's data directory
 - Entry point: `~/.local/bin/linux-wow-launcher`
 - Application icons/entries: the XDG data directory's `icons/` and `applications/`
-- UMU's runtime cache: `~/.local/share/umu` (managed by UMU)
+- UMU's runtimes: `${UMU_FOLDERS_PATH:-${XDG_DATA_HOME:-~/.local/share}}/umu` (managed by UMU)
 
 Proton updates retain earlier versions and the prefix; they do not migrate or
 delete game installations. All clients share the launcher-owned prefix.

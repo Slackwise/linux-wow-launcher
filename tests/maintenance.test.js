@@ -173,6 +173,69 @@ await Promise.resolve().then(async () => {
         !GLib.file_test(rollbackSource, GLib.FileTest.IS_SYMLINK), 'Failed registration must roll back the original directory');
     assert(!exists(`${ROOT}/games/World of Warcraft`), 'Failed registration must not leave a published install');
     backend.setClients = setClients;
+
+    const managedGame = `${ROOT}/games/World of Warcraft/Data/data.bin`;
+    const external = `${temporary}/external-game`;
+    const sharedRuntime = `${home}/.local/share/umu/steamrt3/runtime`;
+    const sharedTool = `${home}/.local/share/umu/compatibilitytools/custom/proton`;
+    const config = `${home}/.config/linux-wow-launcher/settings.json`;
+    file(managedGame, 'managed');
+    file(`${ROOT}/prefix/drive_c/managed`, 'prefix');
+    file(`${external}/Data/data.bin`, 'external');
+    Gio.File.new_for_path(`${ROOT}/prefix/drive_c/external`).make_symbolic_link(external, null);
+    file(`${ROOT}/proton/tool`, 'proton');
+    file(`${ROOT}/umu/umu-run`, 'umu');
+    file(`${ROOT}/app/src/main.js`, 'app');
+    file(`${ROOT}/unrelated`, 'keep');
+    file(`${ROOT}/proton.json`, '{}');
+    file(config, '{}');
+    file(sharedRuntime, 'runtime');
+    file(sharedTool, 'shared tool');
+    file(backend.bin, 'wrapper');
+    backend.recreateShortcuts();
+    await backend.uninstall(false, false);
+    assert(!exists(`${ROOT}/app`) && !exists(backend.bin), 'App-only uninstall must remove app and command');
+    assert(!exists(`${home}/.local/share/applications/${APP_ID}.desktop`) &&
+        !exists(`${home}/.local/share/icons/hicolor/scalable/apps/${APP_ID}.svg`),
+    'App-only uninstall must remove launcher desktop entries and icon');
+    assert(exists(managedGame) && exists(config) && exists(sharedRuntime) && exists(backup),
+        'App-only uninstall must retain managed data, settings, backups and shared runtime');
+
+    file(`${ROOT}/app/src/main.js`, 'app');
+    file(backend.bin, 'wrapper');
+    const mounts = backend.uninstallMounts.bind(backend);
+    backend.uninstallMounts = () => [`${ROOT}/prefix/drive_c/mounted`];
+    await rejects(() => backend.uninstall(true, false), 'mounted filesystem');
+    assert(exists(managedGame) && exists(`${ROOT}/app/src/main.js`),
+        'Mount safety checks must finish before deleting any targets');
+    backend.uninstallMounts = mounts;
+    backend.run = async argv => {
+        if (argv[0] === 'rm')
+            throw new Error('simulated removal failure');
+        return realRun(argv);
+    };
+    await rejects(() => backend.uninstall(true, false), 'simulated removal failure');
+    assert(exists(`${ROOT}/app/src/main.js`) && exists(backend.bin),
+        'Failed data removal must leave the app installed for retry');
+    backend.run = realRun;
+    await backend.uninstall(true, false);
+    assert(!exists(managedGame) && !exists(`${ROOT}/prefix`) && !exists(`${ROOT}/proton`) &&
+        !exists(`${ROOT}/umu`) && !exists(backup) && !exists(config),
+    'Full uninstall must remove managed games, prefix, tools, backups and settings');
+    assert(text(`${external}/Data/data.bin`) === 'external' && exists(sharedRuntime) && exists(`${ROOT}/unrelated`),
+        'Full uninstall must preserve external symlink targets, shared runtime and unrelated files');
+    file(`${ROOT}/app/src/main.js`, 'app');
+    await backend.uninstall(false, true);
+    assert(!exists(sharedRuntime) && exists(sharedTool) && exists(`${external}/Data/data.bin`),
+        'Separately selected runtime removal must preserve other compatibility tools and external games');
+    const customUmu = `${temporary}/custom-umu`;
+    GLib.setenv('UMU_FOLDERS_PATH', customUmu, true);
+    file(`${customUmu}/umu/steamrt4/runtime`, 'custom runtime');
+    file(`${customUmu}/umu/compatibilitytools/tool`, 'custom tool');
+    await backend.uninstall(false, true);
+    assert(!exists(`${customUmu}/umu/steamrt4/runtime`) && exists(`${customUmu}/umu/compatibilitytools/tool`),
+        'Runtime removal must honor UMU_FOLDERS_PATH without deleting shared compatibility tools');
+    GLib.unsetenv('UMU_FOLDERS_PATH');
     print('Maintenance and migration tests passed.');
 }).catch(error => {
     failure = true;

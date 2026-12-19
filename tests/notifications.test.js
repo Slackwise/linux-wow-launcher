@@ -88,6 +88,8 @@ try {
             CloseNotification() {},
         });
     const root = Gio.File.new_for_uri(import.meta.url).get_parent().get_parent().get_path();
+    await finishProcess(startProcess(['gjs', '-m', `${root}/src/main.js`, '--smoke-test']));
+    assert(received.length === 0, 'Normal smoke tests must not send toasts');
     for (const scenario of ['umu', 'arch', 'ubuntu', 'fedora', 'up-to-date', 'errors']) {
         received.length = 0;
         await finishProcess(startProcess(['gjs', '-m', `${root}/src/main.js`, '--smoke-test',
