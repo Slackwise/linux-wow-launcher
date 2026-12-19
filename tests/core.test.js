@@ -356,6 +356,54 @@ await Promise.resolve().then(async () => {
     assert(Gio.File.new_for_path(discovery).query_info('standard::symlink-target',
         Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null).get_symlink_target() === GLib.path_get_dirname(wow),
     'Archon default path must point at selected WoW folder');
+    const shared = new Launcher();
+    shared.prefix = `${temporary}/shared-prefix`;
+    const sharedRoot = `${temporary}/shared-install`;
+    const sharedRetail = `${sharedRoot}/_retail_`;
+    const sharedForever = `${sharedRoot}/_forever_`;
+    file(`${sharedRoot}/.build.info`, 'fixture build metadata');
+    file(`${sharedRoot}/Data/data.fixture`, 'fixture shared game data');
+    file(`${sharedRetail}/Wow.exe`, 'retail fixture');
+    file(`${sharedForever}/Wow.exe`, 'forever fixture');
+    shared.settings = {wow: `${sharedRetail}/Wow.exe`, forever: `${sharedForever}/Wow.exe`};
+    const sharedBridge = `${shared.prefix}/drive_c/Program Files (x86)/World of Warcraft`;
+    GLib.mkdir_with_parents(sharedBridge, 0o700);
+    Gio.File.new_for_path(`${sharedBridge}/_retail_`).make_symbolic_link(sharedRetail, null);
+    Gio.File.new_for_path(`${sharedBridge}/_forever_`).make_symbolic_link(sharedForever, null);
+    const rollbackBridge = shared.configureArchon();
+    const bridgeInfo = Gio.File.new_for_path(sharedBridge).query_info(
+        'standard::symlink-target', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+    assert(bridgeInfo.get_symlink_target() === sharedRoot && exists(`${sharedBridge}/.build.info`) &&
+        exists(`${sharedBridge}/Data/data.fixture`) && exists(`${sharedBridge}/_retail_/Wow.exe`) &&
+        exists(`${sharedBridge}/_forever_/Wow.exe`),
+    'A shared complete install must be exposed whole at Battle.net and Archon C: locations');
+    rollbackBridge();
+    assert(Gio.File.new_for_path(sharedBridge).query_file_type(Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null) ===
+        Gio.FileType.DIRECTORY && Gio.File.new_for_path(`${sharedBridge}/_retail_`).query_file_type(
+            Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null) === Gio.FileType.SYMBOLIC_LINK,
+    'Rolling back a shared-root bridge must restore the previous edition links');
+    shared.executable = kind => kind === 'battlenet' ? '/fixture/Battle.net.exe' : null;
+    shared.ensureBattleNetRuntime = async () => {};
+    shared.prepareLaunch = async executable => {
+        assert(executable === '/fixture/Battle.net.exe' &&
+            Gio.File.new_for_path(sharedBridge).query_info(
+                'standard::symlink-target', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null)
+                .get_symlink_target() === sharedRoot,
+        'Battle.net launch must repair the full install-root bridge before starting');
+        return {argv: [executable], options: {}};
+    };
+    await shared.prepareKind('battlenet');
+    const unsafe = new Launcher();
+    unsafe.prefix = `${temporary}/unsafe-prefix`;
+    const unsafeBridge = `${unsafe.prefix}/drive_c/Program Files (x86)/World of Warcraft`;
+    GLib.mkdir_with_parents(`${temporary}/unsafe-install/Data`, 0o700);
+    file(`${temporary}/unsafe-install/.build.info`, 'fixture metadata');
+    file(`${temporary}/unsafe-install/_retail_/Wow.exe`, 'retail fixture');
+    unsafe.settings = {wow: `${temporary}/unsafe-install/_retail_/Wow.exe`};
+    file(`${unsafeBridge}/keep.txt`, 'user-owned file');
+    throws(() => unsafe.configureArchon(), 'user files');
+    assert(new TextDecoder().decode(GLib.file_get_contents(`${unsafeBridge}/keep.txt`)[1]) === 'user-owned file',
+        'An unexpected file in the existing C: game folder must never be deleted');
     const shortcut = `${temporary}/data/applications/${APP_ID}.wow.desktop`;
     assert(exists(shortcut), 'Selecting client must create direct shortcut');
     const readIcon = filename => {

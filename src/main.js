@@ -787,7 +787,7 @@ async function locateOrMove(kind = 'wow') {
     }
     if (choice.operation === 'use') {
         launcher.setClients(choice.candidate.clients);
-        report('Existing WoW files selected. Shortcuts and Archon discovery paths updated.');
+        report('Existing WoW files selected. The full install root is exposed to Battle.net and Archon when editions share a folder. Restart Battle.net, then use Locate Game on the complete folder containing Data and .build.info.');
         return;
     }
     const plan = await launcher.planWowMove(choice.candidate.root, choice.rootKind);

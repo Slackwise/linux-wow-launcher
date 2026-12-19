@@ -138,7 +138,14 @@ Copying or selecting WoW files does not register them in Battle.net's install
 database. In Battle.net, select the corresponding game and use **Locate Game**,
 choosing the complete `World of Warcraft` folder containing `.build.info` and
 `Data`, not `_retail_` or `_forever_`. For a managed copy in the default data
-directory, browse to `Z:\home\<user>\.local\share\linux-wow-launcher\games\World of Warcraft`.
+directory, the launcher exposes that complete folder at
+`C:\Program Files (x86)\World of Warcraft` in the Proton prefix, so choose it
+in Battle.net's **Locate Game** picker. The bridge is refreshed when a client is
+selected and before Battle.net starts. It replaces only the launcher's existing
+per-edition symlinks, and only when the full game root contains `Data` and
+`.build.info`; unexpected files are preserved and reported rather than removed.
+When editions are in separate roots, they cannot share this single Battle.net
+install location; use one complete shared WoW folder.
 Battle.net stores preferences in
 `prefix/drive_c/users/steamuser/AppData/Roaming/Battle.net/Battle.net.config`,
 but game registration is kept separately in

@@ -583,8 +583,10 @@ export class Launcher {
         if (kind.startsWith('curseforge-'))
             return this.curseforge.prepareLaunch(kind.slice('curseforge-'.length));
         const executable = this.executable(kind);
-        if (kind === 'battlenet' && executable)
+        if (kind === 'battlenet' && executable) {
+            this.configureArchon();
             await this.ensureBattleNetRuntime();
+        }
         return this.prepareLaunch(executable);
     }
 
@@ -1078,29 +1080,95 @@ export class Launcher {
     }
 
     configureArchon() {
-        // Archon discovers these exact C: paths on a fresh profile.
+        // Battle.net and Archon discover the full shared install at this C: path.
+        const rootLink = path(this.prefix, 'drive_c', 'Program Files (x86)', 'World of Warcraft');
         const operations = [];
-        for (const kind of ['wow', 'forever']) {
-            const executable = this.clientExe(kind);
-            if (!executable)
-                continue;
-            const target = GLib.path_get_dirname(executable);
-            const link = path(this.prefix, 'drive_c', 'Program Files (x86)', 'World of Warcraft',
-                kind === 'wow' ? '_retail_' : '_forever_');
-            if (target === link)
-                continue;
-            const file = Gio.File.new_for_path(link);
-            let previous = null;
-            if (file.query_exists(null) || GLib.file_test(link, GLib.FileTest.IS_SYMLINK)) {
-                if (!GLib.file_test(link, GLib.FileTest.IS_SYMLINK))
-                    throw new Error(`Will not replace an existing WoW folder: ${link}`);
-                previous = file.query_info('standard::symlink-target', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null).get_symlink_target();
+        const kinds = new Set(['wow', 'forever', ...Object.keys(this.settings).filter(isWowKind),
+            ...this.wowVariants().map(variant => variant.kind)]);
+        const clients = [...kinds].map(kind => this.clientExe(kind)).filter(Boolean);
+        const roots = new Set(clients.map(executable => {
+            const folder = GLib.path_get_dirname(executable);
+            return editionFolder(GLib.path_get_basename(folder)) ? GLib.path_get_dirname(folder) : folder;
+        }));
+        const sharedRoot = roots.size === 1 ? [...roots][0] : null;
+        const hasSharedInstall = sharedRoot && exists(path(sharedRoot, '.build.info')) &&
+            directory(path(sharedRoot, 'Data'));
+        const rootFile = Gio.File.new_for_path(rootLink);
+        let rootOperation = null;
+        if (hasSharedInstall && sharedRoot !== rootLink) {
+            const type = rootFile.query_file_type(Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+            if (type === Gio.FileType.SYMBOLIC_LINK) {
+                const previous = rootFile.query_info('standard::symlink-target',
+                    Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null).get_symlink_target();
+                if (previous !== sharedRoot) {
+                    if (!exists(path(previous, '.build.info')) || !directory(path(previous, 'Data')))
+                        throw new Error(`Will not replace an unrelated WoW link: ${rootLink}`);
+                    rootOperation = {file: rootFile, link: rootLink, target: sharedRoot, previous};
+                }
+            } else if (type === Gio.FileType.DIRECTORY) {
+                const expected = new Map(clients.map(executable => {
+                    const folder = GLib.path_get_dirname(executable);
+                    if (!editionFolder(GLib.path_get_basename(folder)))
+                        return [null, null];
+                    return [GLib.path_get_basename(folder), folder];
+                }).filter(([name]) => name));
+                const previousLinks = [];
+                for (const name of this.children(rootLink)) {
+                    const child = path(rootLink, name);
+                    if (Gio.File.new_for_path(child).query_file_type(Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null) !==
+                        Gio.FileType.SYMBOLIC_LINK || !expected.has(name)) {
+                        throw new Error(`Will not replace an existing WoW folder containing user files: ${rootLink}`);
+                    }
+                    const target = Gio.File.new_for_path(child)
+                        .query_info('standard::symlink-target', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null)
+                        .get_symlink_target();
+                    if (target !== expected.get(name))
+                        throw new Error(`Will not replace an unrelated WoW client link: ${child}`);
+                    previousLinks.push([name, target]);
+                }
+                rootOperation = {file: rootFile, link: rootLink, target: sharedRoot, previousLinks};
+            } else if (type !== Gio.FileType.UNKNOWN) {
+                throw new Error(`Will not replace a non-directory WoW path: ${rootLink}`);
+            } else {
+                rootOperation = {file: rootFile, link: rootLink, target: sharedRoot};
             }
-            operations.push({file, link, target, previous});
+        } else if (!hasSharedInstall) {
+            for (const [kind, executable] of [['wow', this.clientExe('wow')], ['forever', this.clientExe('forever')]]) {
+                if (!executable)
+                    continue;
+                const target = GLib.path_get_dirname(executable);
+                const link = path(rootLink, kind === 'wow' ? '_retail_' : '_forever_');
+                if (target === link)
+                    continue;
+                const file = Gio.File.new_for_path(link);
+                let previous = null;
+                if (file.query_exists(null) || GLib.file_test(link, GLib.FileTest.IS_SYMLINK)) {
+                    if (!GLib.file_test(link, GLib.FileTest.IS_SYMLINK))
+                        throw new Error(`Will not replace an existing WoW folder: ${link}`);
+                    previous = file.query_info('standard::symlink-target',
+                        Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null).get_symlink_target();
+                }
+                operations.push({file, link, target, previous});
+            }
         }
         const applied = [];
+        const undoRoot = () => {
+            if (GLib.file_test(rootLink, GLib.FileTest.IS_SYMLINK))
+                rootFile.delete(null);
+            if (rootOperation.previousLinks) {
+                GLib.mkdir_with_parents(rootLink, 0o700);
+                for (const [name, target] of rootOperation.previousLinks)
+                    Gio.File.new_for_path(path(rootLink, name)).make_symbolic_link(target, null);
+            } else if (rootOperation.previous !== undefined) {
+                rootFile.make_symbolic_link(rootOperation.previous, null);
+            }
+        };
         const rollback = () => {
             for (const operation of [...applied].reverse()) {
+                if (operation === rootOperation) {
+                    undoRoot();
+                    continue;
+                }
                 if (GLib.file_test(operation.link, GLib.FileTest.IS_SYMLINK))
                     operation.file.delete(null);
                 if (operation.previous !== null)
@@ -1108,6 +1176,18 @@ export class Launcher {
             }
         };
         try {
+            if (rootOperation) {
+                applied.push(rootOperation);
+                GLib.mkdir_with_parents(GLib.path_get_dirname(rootLink), 0o700);
+                if (rootOperation.previousLinks) {
+                    for (const [name] of rootOperation.previousLinks)
+                        Gio.File.new_for_path(path(rootLink, name)).delete(null);
+                    rootFile.delete(null);
+                } else if (rootOperation.previous !== undefined) {
+                    rootFile.delete(null);
+                }
+                rootFile.make_symbolic_link(rootOperation.target, null);
+            }
             for (const operation of operations) {
                 GLib.mkdir_with_parents(GLib.path_get_dirname(operation.link), 0o700);
                 applied.push(operation);
