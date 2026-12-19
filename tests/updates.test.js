@@ -4,6 +4,7 @@ import {DriverUpdates} from '../src/drivers.js';
 import {parseAptPolicy} from '../src/distros/ubuntu.js';
 import {parseArchUpdates} from '../src/distros/arch.js';
 import {fedora, parseRpmPackages} from '../src/distros/fedora.js';
+import {latestScheduledDate, UpdateSchedule} from '../src/update-schedule.js';
 
 function assert(condition, message) {
     if (!condition)
@@ -31,12 +32,31 @@ try {
     const {Launcher} = await import('../src/core.js');
     if (ARGV[0] === '--system-check') {
         const launcher = new Launcher(print);
-        const [proton, driver] = await Promise.all([
-            launcher.checkProtonUpdate(), new DriverUpdates(launcher).check(),
+        const [proton, umu, driver] = await Promise.all([
+            launcher.checkProtonUpdate(), launcher.checkUmuUpdate(), new DriverUpdates(launcher).check(),
         ]);
         print(`Proton: installed=${proton.installedVersion ?? 'none'}, latest=${proton.latestVersion}, update=${proton.updateAvailable}`);
+        print(umu.message ?? `UMU: installed=${umu.installedVersion ?? 'unknown'}, latest=${umu.latestVersion}, update=${umu.updateAvailable}`);
         print(driver.message);
     } else {
+        const date = value => GLib.DateTime.new_from_iso8601(value, null);
+        assert(latestScheduledDate(date('2026-03-08T15:59:00Z')) === '2026-03-07',
+            'Before 9 a.m. PDT the previous scheduled day is due');
+        assert(latestScheduledDate(date('2026-03-08T16:00:00Z')) === '2026-03-08',
+            'Schedule must follow Pacific daylight saving time');
+        assert(latestScheduledDate(date('2026-12-18T16:59:00Z')) === '2026-12-17' &&
+            latestScheduledDate(date('2026-12-18T17:00:00Z')) === '2026-12-18',
+        'Schedule must follow Pacific standard time');
+        const scheduleFile = `${temporary}/schedule.json`;
+        const schedule = new UpdateSchedule(scheduleFile);
+        assert(schedule.claim(date('2026-12-18T18:00:00Z')), 'A missed scheduled check must be claimed');
+        assert(!new UpdateSchedule(scheduleFile).claim(date('2026-12-19T16:59:00Z')),
+            'Repeated launches before the next 9 a.m. must not recheck');
+        assert(schedule.claim(date('2026-12-19T17:00:00Z')), 'The next daily check must become due at 9 a.m.');
+        assert(schedule.claim(date('2026-12-21T16:00:00Z')), 'A missed check must catch up before 9 a.m.');
+        assert(!schedule.claim(date('2026-12-21T17:00:00Z')), 'An early catch-up must not repeat at 9 a.m. on the same day');
+        assert(schedule.claim(date('2026-12-22T16:00:00Z'), true), 'Manual checks can bypass the daily limit');
+        assert(!schedule.claim(date('2026-12-22T17:00:00Z')), 'A manual morning check must prevent an automatic duplicate');
         const proton = new Launcher();
         const release = {
             tag_name: 'fixture-v2', assets: [{

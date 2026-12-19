@@ -7,19 +7,24 @@ export function notificationPreview(scenario) {
         release: {tag_name: 'preview-new'},
     };
     const driver = {hardware: false, message: 'PREVIEW: No NVIDIA update.', plan: null};
+    const umu = {source: 'local', installedVersion: 'preview-new', latestVersion: 'preview-new', updateAvailable: false};
+    if (scenario === 'umu')
+        return {proton: {...proton, updateAvailable: false}, driver,
+            umu: {...umu, installedVersion: 'preview-old', updateAvailable: true, release: {tag_name: 'preview-new'}}};
     if (scenario === 'proton')
-        return {proton, driver};
+        return {proton, driver, umu};
     if (scenario === 'up-to-date')
-        return {proton: {...proton, installedVersion: 'preview-new', updateAvailable: false}, driver};
+        return {proton: {...proton, installedVersion: 'preview-new', updateAvailable: false}, driver, umu};
     if (scenario === 'errors')
-        return {protonError: 'Simulated offline release check.', driverError: 'Simulated package metadata failure.'};
+        return {protonError: 'Simulated offline release check.', umuError: 'Simulated UMU release check failure.',
+            driverError: 'Simulated package metadata failure.'};
     const distro = distroById(scenario);
     if (!distro)
         throw new Error('Unknown notification preview scenario.');
-    return {proton, driver: distro.previewDriverUpdate()};
+    return {proton, driver: distro.previewDriverUpdate(), umu};
 }
 
-export function publishUpdateNotifications(app, proton, driver, notified, preview = false) {
+export function publishUpdateNotifications(app, proton, driver, notified, preview = false, umu = null) {
     const prefix = preview ? 'PREVIEW: ' : '';
     const publish = (id, signature, title, body, action) => {
         if (notified.get(id) === signature)
@@ -44,6 +49,15 @@ export function publishUpdateNotifications(app, proton, driver, notified, previe
                 'app.show-proton-updates');
         } else {
             withdraw('proton-update');
+        }
+    }
+    if (umu) {
+        if (umu.updateAvailable) {
+            publish('umu-update', umu.latestVersion, 'UMU update available',
+                `${umu.latestVersion} is available. Open Linux WoW Launcher for details.`,
+                'app.show-umu-updates');
+        } else {
+            withdraw('umu-update');
         }
     }
     if (driver) {

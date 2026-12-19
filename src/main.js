@@ -4,6 +4,7 @@ import GLib from 'gi://GLib';
 import {APP_ID, Launcher, startProcess, finishProcess} from './core.js';
 import {DriverUpdates} from './drivers.js';
 import {notificationPreview, publishUpdateNotifications} from './notifications.js';
+import {UpdateSchedule} from './update-schedule.js';
 
 const args = ARGV;
 const smokeTest = args.includes('--smoke-test');
@@ -31,14 +32,19 @@ let drivers;
 let checkingUpdates = false;
 let checkUpdatesAction;
 let protonCheck;
+let umuCheck;
 let driverCheck;
 let protonUpdateButton;
+let umuUpdateButton;
 let driverUpdateButton;
 let protonNotice;
+let umuNotice;
 let driverNotice;
 let protonDetails = 'Proton-CachyOS has not been checked yet.';
+let umuDetails = 'UMU has not been checked yet.';
 let driverDetails = 'NVIDIA drivers have not been checked yet.';
 const notified = new Map();
+let updateSchedule;
 
 function report(message) {
     print(message);
@@ -88,6 +94,7 @@ function refresh() {
         action.set_enabled(!preview && !busy && !running.size && (!kind || Boolean(launcher.executable(kind))));
     checkUpdatesAction?.set_enabled(!busy && !checkingUpdates);
     protonUpdateButton?.set_sensitive(!preview && !busy && !running.size && !checkingUpdates && Boolean(protonCheck?.updateAvailable));
+    umuUpdateButton?.set_sensitive(!preview && !busy && !running.size && !checkingUpdates && Boolean(umuCheck?.updateAvailable));
     driverUpdateButton?.set_sensitive(!preview && !busy && !running.size && !checkingUpdates && Boolean(driverCheck?.plan));
 }
 
@@ -104,6 +111,13 @@ function showProtonCheck(check) {
     setNotice(protonNotice, `Proton-CachyOS ${check.latestVersion} is available.`, check.updateAvailable);
     protonUpdateButton.set_label(check.installedVersion ? 'Update' : 'Install');
     protonUpdateButton.set_visible(check.updateAvailable);
+}
+
+function showUmuCheck(check) {
+    umuCheck = check;
+    umuDetails = check.message ?? `Installed: ${check.installedVersion ?? 'unknown'}\nLatest: ${check.latestVersion}\n${check.updateAvailable ? 'A user-local update is available.' : 'Portable UMU is up to date.'}`;
+    setNotice(umuNotice, `UMU ${check.latestVersion} is available.`, check.updateAvailable);
+    umuUpdateButton.set_visible(check.updateAvailable);
 }
 
 function showDriverCheck(check) {
@@ -126,6 +140,10 @@ function showCheckFailure(kind, error) {
         protonDetails = `Proton update check failed: ${message}`;
         protonUpdateButton.set_visible(false);
         setNotice(protonNotice, 'Proton update check failed. View details.', true, true);
+    } else if (kind === 'umu') {
+        umuDetails = `UMU update check failed: ${message}`;
+        umuUpdateButton.set_visible(false);
+        setNotice(umuNotice, 'UMU update check failed. View details.', true, true);
     } else {
         driverDetails = `NVIDIA update check failed: ${message}`;
         driverUpdateButton.set_visible(false);
@@ -137,8 +155,8 @@ function showUpdateDetails(kind) {
     window.present();
     const dialog = new Gtk.MessageDialog({
         transient_for: window, modal: true, message_type: Gtk.MessageType.INFO,
-        text: kind === 'proton' ? 'Proton-CachyOS updates' : kind === 'driver' ? 'NVIDIA driver updates' : 'Update check details',
-        secondary_text: kind === 'proton' ? protonDetails : kind === 'driver' ? driverDetails : `${protonDetails}\n\n${driverDetails}`,
+        text: kind === 'proton' ? 'Proton-CachyOS updates' : kind === 'umu' ? 'UMU updates' : kind === 'driver' ? 'NVIDIA driver updates' : 'Update check details',
+        secondary_text: kind === 'proton' ? protonDetails : kind === 'umu' ? umuDetails : kind === 'driver' ? driverDetails : `${protonDetails}\n\n${umuDetails}\n\n${driverDetails}`,
         buttons: Gtk.ButtonsType.CLOSE,
     });
     dialog.connect('response', () => dialog.destroy());
@@ -168,10 +186,13 @@ async function checkUpdates() {
         return;
     checkingUpdates = true;
     protonCheck = null;
+    umuCheck = null;
     driverCheck = null;
     protonDetails = 'Checking latest Proton-CachyOS release...';
+    umuDetails = 'Checking UMU...';
     driverDetails = 'Checking NVIDIA graphics and distro packages...';
     setNotice(protonNotice, '', false);
+    setNotice(umuNotice, '', false);
     setNotice(driverNotice, '', false);
     app.hold();
     refresh();
@@ -181,6 +202,10 @@ async function checkUpdates() {
                 showCheckFailure('proton', preview.protonError);
             else
                 showProtonCheck(preview.proton);
+            if (preview.umuError)
+                showCheckFailure('umu', preview.umuError);
+            else
+                showUmuCheck(preview.umu);
             if (preview.driverError)
                 showCheckFailure('driver', preview.driverError);
             else
@@ -189,14 +214,29 @@ async function checkUpdates() {
         } else {
             await Promise.all([
                 launcher.checkProtonUpdate().then(showProtonCheck, error => showCheckFailure('proton', error)),
+                launcher.checkUmuUpdate().then(showUmuCheck, error => showCheckFailure('umu', error)),
                 drivers.check().then(showDriverCheck, error => showCheckFailure('driver', error)),
             ]);
         }
-        publishUpdateNotifications(app, protonCheck, driverCheck, notified, Boolean(preview));
+        publishUpdateNotifications(app, protonCheck, driverCheck, notified, Boolean(preview), umuCheck);
     } finally {
         checkingUpdates = false;
         refresh();
         app.release();
+    }
+}
+
+function checkScheduledUpdates() {
+    try {
+        if (!checkingUpdates && updateSchedule.claim()) {
+            checkUpdates().catch(error => {
+                console.error(error.message);
+                report(`Update check failed: ${error.message}`);
+            });
+        }
+    } catch (error) {
+        console.error(error.message);
+        report(`Update scheduling failed: ${error.message}`);
     }
 }
 
@@ -210,8 +250,23 @@ async function updateProton() {
         `Installed: ${check.installedVersion ?? 'none'}\nLatest: ${check.latestVersion}\n\nDownloads stay user-local. Earlier Proton versions and game files are retained.`, 'Install update')) {
         await launcher.ensureProton(true, check.release);
         showProtonCheck({...check, installedVersion: launcher.proton.version, updateAvailable: false});
-        publishUpdateNotifications(app, protonCheck, driverCheck, notified);
+        publishUpdateNotifications(app, protonCheck, driverCheck, notified, false, umuCheck);
         report(`Proton-CachyOS ${launcher.proton.version} is ready.`);
+    }
+}
+
+async function updateUmu() {
+    if (preview)
+        throw new Error('Notification previews cannot install software.');
+    const check = umuCheck;
+    if (!check?.updateAvailable)
+        throw new Error('Check UMU updates first.');
+    if (await confirmMaintenance('Update portable UMU?',
+        `Installed: ${check.installedVersion ?? 'unknown'}\nLatest: ${check.latestVersion}\n\nThe verified download replaces only the launcher-managed UMU files. Game files and the Steam runtime are retained.`, 'Install update')) {
+        await launcher.ensureUmu(true, check.release);
+        showUmuCheck({...check, installedVersion: check.latestVersion, updateAvailable: false});
+        publishUpdateNotifications(app, protonCheck, driverCheck, notified, false, umuCheck);
+        report(`UMU ${check.latestVersion} is ready.`);
     }
 }
 
@@ -457,16 +512,26 @@ function utilitiesMenu() {
     const updates = new Gio.Menu();
     checkUpdatesAction = new Gio.SimpleAction({name: 'check-updates'});
     checkUpdatesAction.connect('activate', () => {
+        if (checkingUpdates)
+            return;
+        if (!preview) {
+            try {
+                updateSchedule.claim(undefined, true);
+            } catch (error) {
+                console.error(error.message);
+                report(`Update scheduling failed: ${error.message}`);
+            }
+        }
         checkUpdates().catch(error => {
             console.error(error.message);
             report(`Update check failed: ${error.message}`);
         });
     });
     app.add_action(checkUpdatesAction);
-    updates.append('Check Proton and NVIDIA updates', 'app.check-updates');
+    updates.append('Check Proton, UMU and NVIDIA updates', 'app.check-updates');
     for (const [name, kind, label] of [
         ['show-update-details', 'all', 'View update details'],
-        ['show-proton-updates', 'proton', null], ['show-driver-updates', 'driver', null],
+        ['show-proton-updates', 'proton', null], ['show-umu-updates', 'umu', null], ['show-driver-updates', 'driver', null],
     ]) {
         const action = new Gio.SimpleAction({name});
         action.connect('activate', () => showUpdateDetails(kind));
@@ -526,6 +591,7 @@ app.connect('activate', () => {
         return;
     }
     launcher = new Launcher(report, confirmPackages);
+    updateSchedule = new UpdateSchedule();
     drivers = new DriverUpdates(launcher);
     window = new Gtk.ApplicationWindow({
         application: app, title: 'Linux WoW Launcher', default_width: 620, default_height: 460,
@@ -560,10 +626,13 @@ app.connect('activate', () => {
         box.append(row);
     }
     protonNotice = updateNotice(updateProton, 'proton');
+    umuNotice = updateNotice(updateUmu, 'umu');
     driverNotice = updateNotice(updateDriver, 'driver');
     protonUpdateButton = protonNotice.action;
+    umuUpdateButton = umuNotice.action;
     driverUpdateButton = driverNotice.action;
     box.append(protonNotice.bar);
+    box.append(umuNotice.bar);
     box.append(driverNotice.bar);
     status = new Gtk.Label({
         label: preview ? 'Notification preview only. No downloads or system changes. Recheck from Utilities to repeat the toasts.' :
@@ -608,7 +677,9 @@ app.connect('activate', () => {
             } else {
                 if (protonNotice.bar.get_visible() !== Boolean(preview.protonError || preview.proton.updateAvailable))
                     throw new Error('Unexpected Proton preview notice visibility.');
-                if (driverUpdateButton.get_sensitive() || protonUpdateButton.get_sensitive())
+                if (umuNotice.bar.get_visible() !== Boolean(preview.umuError || preview.umu.updateAvailable))
+                    throw new Error('Unexpected UMU preview notice visibility.');
+                if (driverUpdateButton.get_sensitive() || protonUpdateButton.get_sensitive() || umuUpdateButton.get_sensitive())
                     throw new Error('Preview update actions must be disabled.');
                 if (!preview.driver?.plan && driverUpdateButton.get_visible())
                     throw new Error('Advisory-only previews must not show a driver update action.');
@@ -618,9 +689,10 @@ app.connect('activate', () => {
             return GLib.SOURCE_REMOVE;
         });
     } else if (!preview) {
-        checkUpdates().catch(error => {
-            console.error(error.message);
-            report(`Update check failed: ${error.message}`);
+        checkScheduledUpdates();
+        GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 60, () => {
+            checkScheduledUpdates();
+            return GLib.SOURCE_CONTINUE;
         });
     }
 });

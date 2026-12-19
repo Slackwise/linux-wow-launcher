@@ -59,6 +59,12 @@ export function selectAsset(release, kind) {
     return asset;
 }
 
+function umuAsset(release) {
+    if (typeof release.tag_name !== 'string' || !release.tag_name.trim())
+        throw new Error('UMU release has no version tag.');
+    return selectAsset(release, 'umu');
+}
+
 export function stripBattleNetRegistry(contents) {
     return contents.split(/(?=^\[)/m).filter(block => {
         const header = block.match(/^\[([^\]]+)\]/);
@@ -252,25 +258,69 @@ export class Launcher {
         return names.sort();
     }
 
-    async ensureUmu() {
-        const installed = this.findProgram('umu-run');
-        if (installed)
-            return [installed];
-        await this.ensureDependency('python');
+    async checkUmuUpdate() {
+        const system = this.findProgram('umu-run');
+        if (system)
+            return {source: 'system', updateAvailable: false,
+                message: `Using system UMU at ${system}. Update it through its package manager.`};
         const local = path(ROOT, 'umu', 'umu-run');
         if (!exists(local)) {
+            if (exists(path(ROOT, 'umu')))
+                throw new Error(`Portable UMU directory is incomplete. Inspect ${path(ROOT, 'umu')} before reinstalling.`);
+            return {source: 'none', updateAvailable: false,
+                message: 'Portable UMU is not installed. It will be downloaded when needed.'};
+        }
+        const installedVersion = readJson(path(ROOT, 'umu', '.launcher-release.json')).version ?? null;
+        const release = await this.release('Open-Wine-Components/umu-launcher');
+        umuAsset(release);
+        return {source: 'local', release, installedVersion, latestVersion: release.tag_name,
+            updateAvailable: installedVersion !== release.tag_name};
+    }
+
+    async ensureUmu(update = false, checkedRelease = null) {
+        const installed = this.findProgram('umu-run');
+        if (installed) {
+            if (update)
+                throw new Error('System UMU must be updated using its package manager.');
+            return [installed];
+        }
+        await this.ensureDependency('python');
+        const local = path(ROOT, 'umu', 'umu-run');
+        if (!exists(local) && exists(path(ROOT, 'umu')))
+            throw new Error(`Portable UMU directory is incomplete. Inspect ${path(ROOT, 'umu')} before reinstalling.`);
+        if (!exists(local) || update) {
             this.report('Downloading portable UMU (Steam is not required)...');
-            const asset = selectAsset(await this.release('Open-Wine-Components/umu-launcher'), 'umu');
+            const release = checkedRelease ?? await this.release('Open-Wine-Components/umu-launcher');
+            const asset = umuAsset(release);
             await this.temporary(async temp => {
                 const archive = path(temp, asset.name);
                 await this.downloadAsset(asset, archive);
                 const staging = path(ROOT, `.umu-staging-${GLib.uuid_string_random()}`);
+                const destination = path(ROOT, 'umu');
+                const backup = path(ROOT, `.umu-backup-${GLib.uuid_string_random()}`);
                 try {
                     await this.extractTar(archive, staging);
                     if (!exists(path(staging, 'umu', 'umu-run')))
                         throw new Error('Portable UMU entry point is missing.');
-                    Gio.File.new_for_path(path(staging, 'umu')).move(
-                        Gio.File.new_for_path(path(ROOT, 'umu')), Gio.FileCopyFlags.NONE, null, null);
+                    writeJson(path(staging, 'umu', '.launcher-release.json'), {version: release.tag_name});
+                    const previous = exists(destination);
+                    if (previous)
+                        Gio.File.new_for_path(destination).move(Gio.File.new_for_path(backup), Gio.FileCopyFlags.NONE, null, null);
+                    try {
+                        Gio.File.new_for_path(path(staging, 'umu')).move(
+                            Gio.File.new_for_path(destination), Gio.FileCopyFlags.NONE, null, null);
+                    } catch (error) {
+                        if (previous) {
+                            try {
+                                Gio.File.new_for_path(backup).move(Gio.File.new_for_path(destination), Gio.FileCopyFlags.NONE, null, null);
+                            } catch (rollback) {
+                                throw new Error(`UMU update failed: ${error.message}. Restore the previous installation from ${backup}: ${rollback.message}`);
+                            }
+                        }
+                        throw error;
+                    }
+                    if (previous)
+                        await this.run(['rm', '-rf', '--', backup]);
                 } finally {
                     if (exists(staging))
                         await this.run(['rm', '-rf', '--', staging]);

@@ -16,6 +16,13 @@
             "problemMatcher": []
         },
         {
+            "label": "Toasts: Preview UMU update",
+            "type": "process",
+            "command": "gjs",
+            "args": ["-m", "${workspaceFolder}/src/main.js", "--test-update-notifications=umu"],
+            "problemMatcher": []
+        },
+        {
             "label": "Toasts: Preview Ubuntu updates",
             "type": "process",
             "command": "gjs",

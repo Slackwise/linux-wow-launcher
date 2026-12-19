@@ -49,6 +49,12 @@ try {
     const current = notificationPreview('up-to-date');
     publishUpdateNotifications(fakeApp, current.proton, current.driver, notified);
     assert(withdrawn.length === 2, 'Resolved updates must withdraw stale toasts');
+    const umuFixture = notificationPreview('umu');
+    publishUpdateNotifications(fakeApp, null, null, notified, false, umuFixture.umu);
+    publishUpdateNotifications(fakeApp, null, null, notified, false, umuFixture.umu);
+    assert(sent.filter(id => id === 'umu-update').length === 1, 'UMU toasts must be deduplicated');
+    publishUpdateNotifications(fakeApp, null, null, notified, false, current.umu);
+    assert(withdrawn.includes('umu-update'), 'Resolved UMU updates must withdraw stale toasts');
     await own('org.gtk.Notifications', '/org/gtk/Notifications',
         `<node><interface name="org.gtk.Notifications">
         <method name="AddNotification"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/></method>
@@ -82,13 +88,18 @@ try {
             CloseNotification() {},
         });
     const root = Gio.File.new_for_uri(import.meta.url).get_parent().get_parent().get_path();
-    for (const scenario of ['arch', 'ubuntu', 'fedora', 'up-to-date', 'errors']) {
+    for (const scenario of ['umu', 'arch', 'ubuntu', 'fedora', 'up-to-date', 'errors']) {
         received.length = 0;
         await finishProcess(startProcess(['gjs', '-m', `${root}/src/main.js`, '--smoke-test',
             `--test-update-notifications=${scenario}`]));
-        const expected = ['up-to-date', 'errors'].includes(scenario) ? 0 : 2;
+        const expected = ['up-to-date', 'errors'].includes(scenario) ? 0 : scenario === 'umu' ? 1 : 2;
         assert(received.length === expected, `Expected ${expected} native toasts for ${scenario}, got ${received.length}`);
-        if (expected) {
+        if (scenario === 'umu') {
+            const umu = received.find(note => note.title.includes('UMU'));
+            assert(umu && umu.body.includes('PREVIEW'), 'UMU preview toast must reach the notification service');
+            if (umu.action)
+                assert(umu.action === 'app.show-umu-updates', 'UMU toast must open details');
+        } else if (expected) {
             assert(received.some(note => note.title.includes('Proton-CachyOS')), 'Proton toast must reach the notification service');
             const driver = received.find(note => note.title.includes('NVIDIA'));
             assert(driver && driver.body.includes('PREVIEW'), 'Driver toast must be visibly marked as a preview');

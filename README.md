@@ -48,7 +48,7 @@ authorization prompt using `pkexec` (normally available on GNOME), or
 `sudo -A` when an askpass helper is configured. If neither is available,
 the app reports the required package so you can install it manually.
 Nothing downloads Proton or Windows apps just by installing or opening the UI.
-Startup does make read-only update checks as described below.
+The app makes scheduled read-only update checks as described below.
 An appropriate Vulkan-capable graphics driver must already be installed.
 UMU downloads Valve's matching Steam Linux Runtime on first execution.
 That runtime and Proton require substantial disk space, internet access and
@@ -88,17 +88,24 @@ updating Archon or Proton.
 
 ### Startup and update checks
 
-After opening its window, the app checks the latest stable Proton-CachyOS
-GitHub release and NVIDIA driver status without blocking normal app controls.
-Use **Utilities > Check Proton and NVIDIA updates** to recheck. Errors are
-shown independently; a failed/offline check is not treated as "up to date."
+The app automatically checks Proton-CachyOS, launcher-managed UMU, and NVIDIA
+driver status once per scheduled day, around **9 a.m. Pacific time** (PST/PDT).
+If the app is closed, it catches up on the next launch. A failed check is not
+retried automatically until the next scheduled day, and an early catch-up
+prevents another automatic check that day. Use **Utilities > Check
+Proton, UMU and NVIDIA updates** to recheck at any time. Checks do not block
+normal app controls. Errors are shown independently, never as "up to date."
 Only metadata and package indexes are checked automatically, not application
 binaries. Installation and system changes always require confirmation.
 
 Compact, dismissible in-app notices show available updates and check failures.
 **Details** opens the full result; **Utilities > View update details** remains
-available after dismissal. Proton updates require confirmation and stay
-user-local. Older Proton versions and game files stay.
+available after dismissal. Proton and portable UMU updates require confirmation
+and stay user-local. Older Proton versions and game files stay. Portable UMU
+installed before version tracking was added is offered a refresh because its
+version is unknown. A system `umu-run` is managed by its package manager instead
+and is not replaced or checked against upstream by the app. If UMU is absent,
+the app downloads it only when needed.
 
 Newly detected updates also send system toast notifications, deduplicated within
 the session. While the app is running, clicking a toast opens update details;
@@ -194,6 +201,7 @@ are redistributed in this project's releases.
 - App, Proton versions, UMU, Archon metadata and shared Wine prefix:
   `${XDG_DATA_HOME:-~/.local/share}/linux-wow-launcher/`
 - Settings: `${XDG_CONFIG_HOME:-~/.config}/linux-wow-launcher/settings.json`
+- Automatic-check schedule: `${XDG_CONFIG_HOME:-~/.config}/linux-wow-launcher/update-schedule.json`
 - Moved games and settings backups: `games/` and `backups/` inside the app's data directory
 - Entry point: `~/.local/bin/linux-wow-launcher`
 - Application icons/entries: the XDG data directory's `icons/` and `applications/`
@@ -240,7 +248,7 @@ From the repository, preview actual desktop toasts and in-app notices:
 gjs -m src/main.js --test-update-notifications=ubuntu
 ```
 
-Scenarios: `proton`, `ubuntu`, `arch`, `fedora`, `up-to-date`, and `errors`.
+Scenarios: `proton`, `umu`, `ubuntu`, `arch`, `fedora`, `up-to-date`, and `errors`.
 Previews are visibly marked, skip network checks, and disable software
 installation, launches and maintenance. Recheck from Utilities to repeat them.
 These developer flags are intentionally absent from normal command-line help.

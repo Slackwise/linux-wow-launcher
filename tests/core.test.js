@@ -190,24 +190,55 @@ await Promise.resolve().then(async () => {
     };
     await update.ensureProton(true);
 
-    if (!GLib.find_program_in_path('umu-run')) {
+    {
         const umuFixture = `${temporary}/umu-archive/umu`;
         file(`${umuFixture}/umu-run`, '#!/usr/bin/env python3\n');
         const umuArchive = `${temporary}/umu-fixture.tar`;
         await backend.run(['tar', '-cf', umuArchive, '-C', GLib.path_get_dirname(umuFixture), 'umu']);
         const umuDigest = (await backend.run(['sha256sum', umuArchive])).split(/\s/)[0];
         const portable = new Launcher();
-        portable.release = async () => ({tag_name: 'umu-fixture', assets: [{
+        portable.findProgram = name => name === 'umu-run' ? null : GLib.find_program_in_path(name);
+        const umuRelease = {tag_name: 'umu-fixture', assets: [{
             ...asset('umu-launcher-fixture-zipapp.tar'), digest: `sha256:${umuDigest}`,
-        }]});
+        }]};
+        portable.release = async () => umuRelease;
         portable.download = async (_url, filename) => {
             Gio.File.new_for_path(umuArchive).copy(Gio.File.new_for_path(filename), Gio.FileCopyFlags.NONE, null, null);
         };
+        file(`${ROOT}/umu/unexpected`, 'keep');
+        await rejects(() => portable.checkUmuUpdate(), 'directory is incomplete');
+        await rejects(() => portable.ensureUmu(), 'directory is incomplete');
+        assert(exists(`${ROOT}/umu/unexpected`), 'An incomplete UMU directory must not be overwritten');
+        Gio.File.new_for_path(`${ROOT}/umu/unexpected`).delete(null);
+        Gio.File.new_for_path(`${ROOT}/umu`).delete(null);
         const command = await portable.ensureUmu();
         assert(command[0] === 'python3' && exists(command[1]), 'Portable UMU must install without a build');
+        assert(readJson(`${ROOT}/umu/.launcher-release.json`).version === 'umu-fixture', 'UMU release must be recorded with the installed files');
+        assert(!(await portable.checkUmuUpdate()).updateAvailable, 'Installed UMU version must be compared with the release');
         portable.download = () => { throw new Error('Unexpected duplicate UMU download'); };
         await portable.ensureUmu();
+        const newer = {...umuRelease, tag_name: 'umu-new'};
+        portable.release = async () => newer;
+        assert((await portable.checkUmuUpdate()).updateAvailable, 'New UMU version must offer an update');
+        portable.release = async () => ({...newer, tag_name: ''});
+        await rejects(() => portable.checkUmuUpdate(), 'no version tag');
+        portable.release = async () => newer;
+        await rejects(() => portable.ensureUmu(true, newer), 'Unexpected duplicate UMU download');
+        assert(readJson(`${ROOT}/umu/.launcher-release.json`).version === 'umu-fixture' && exists(command[1]),
+            'Failed UMU download must preserve the previous installation');
+        portable.download = async (_url, filename) => {
+            Gio.File.new_for_path(umuArchive).copy(Gio.File.new_for_path(filename), Gio.FileCopyFlags.NONE, null, null);
+        };
+        await portable.ensureUmu(true, newer);
+        assert(readJson(`${ROOT}/umu/.launcher-release.json`).version === 'umu-new', 'UMU update must replace the version and files');
+        Gio.File.new_for_path(`${ROOT}/umu/.launcher-release.json`).delete(null);
+        assert((await portable.checkUmuUpdate()).updateAvailable, 'Legacy installs without a version must offer an update');
+        portable.findProgram = name => name === 'umu-run' ? '/usr/bin/umu-run' : GLib.find_program_in_path(name);
+        portable.release = () => { throw new Error('System UMU must not require a GitHub check'); };
+        assert((await portable.checkUmuUpdate()).source === 'system', 'System UMU must be managed externally');
+        await rejects(() => portable.ensureUmu(true, newer), 'package manager');
         assert(!portable.children(ROOT).some(name => name.startsWith('.umu-staging-')), 'UMU staging must be cleaned up');
+        assert(!portable.children(ROOT).some(name => name.startsWith('.umu-backup-')), 'Successful UMU updates must remove backups');
     }
     assert(exists(`${update.proton.directory}/proton`), 'Verified archive must install a usable tool');
     assert(readJson(`${ROOT}/proton.json`).version === 'fixture-v1', 'Successful Proton update must persist');
