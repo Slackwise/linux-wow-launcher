@@ -18,6 +18,16 @@ function assert(condition, message) {
         throw new Error(message);
 }
 
+function assertWindowSizing(output) {
+    const match = output.match(/Window sizing: content=(\d+), viewport=(\d+), total=(\d+), monitor=(\d+)/);
+    assert(match, 'Smoke test must report measured window sizing');
+    const [, content, viewport, total, monitor] = match.map(Number);
+    if (monitor >= content + 120)
+        assert(total <= viewport + 1, `Content that fits on the screen must not scroll: ${match[0]}`);
+    if (content > monitor)
+        assert(total > viewport, 'Content larger than the screen must remain scrollable');
+}
+
 function own(name, path, xml, implementation) {
     return new Promise((resolve, reject) => {
         const owner = Gio.bus_own_name(Gio.BusType.SESSION, name, Gio.BusNameOwnerFlags.NONE,
@@ -88,12 +98,14 @@ try {
             CloseNotification() {},
         });
     const root = Gio.File.new_for_uri(import.meta.url).get_parent().get_parent().get_path();
-    await finishProcess(startProcess(['gjs', '-m', `${root}/src/main.js`, '--smoke-test']));
+    const smokeOutput = await finishProcess(startProcess(['gjs', '-m', `${root}/src/main.js`, '--smoke-test']));
+    assertWindowSizing(smokeOutput);
     assert(received.length === 0, 'Normal smoke tests must not send toasts');
     for (const scenario of ['launcher', 'umu', 'arch', 'ubuntu', 'fedora', 'up-to-date', 'errors']) {
         received.length = 0;
-        await finishProcess(startProcess(['gjs', '-m', `${root}/src/main.js`, '--smoke-test',
+        const output = await finishProcess(startProcess(['gjs', '-m', `${root}/src/main.js`, '--smoke-test',
             `--test-update-notifications=${scenario}`]));
+        assertWindowSizing(output);
         const expected = ['up-to-date', 'errors'].includes(scenario) ? 0 : ['umu', 'launcher'].includes(scenario) ? 1 : 2;
         assert(received.length === expected, `Expected ${expected} native toasts for ${scenario}, got ${received.length}`);
         if (scenario === 'launcher') {

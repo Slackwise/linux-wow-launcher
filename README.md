@@ -63,8 +63,8 @@ working unprivileged namespaces; locked-down container environments may not work
    Proton-CachyOS SLR build and portable UMU are downloaded if absent.
    Complete Blizzard's Windows setup and close Battle.net to finish the operation.
 3. Launch Battle.net and install whichever WoW editions you want there.
-4. Use **Select WoW .exe** and **Select Forever .exe** to choose existing clients,
-   including clients on another disk. Default `_retail_` / `_forever_` clients
+4. Use the menu beside **Retail** or **Forever** to select an existing client
+   executable, including clients on another disk. Default `_retail_` / `_forever_` clients
    in the managed prefix are also detected automatically. Installed editions
    are grouped as Retail, Forever, and Classic (including Classic Era and
    Anniversary). Unrecognized editions appear under **Other editions**.
@@ -79,12 +79,14 @@ working unprivileged namespaces; locked-down container environments may not work
 
 Application-menu icons directly launch Battle.net, detected WoW editions and Archon
 through Proton, and installed CurseForge versions in their selected mode,
-without first opening the launcher window. Use the **ellipsis
-utilities menu > Recreate desktop icons** after installing games or deleting
+without first opening the launcher window. Use **Application menu >
+Recreate desktop icons** after installing games or deleting
 shortcuts. It recreates the launcher entry, installed-client entries and artwork.
 These are standard `.desktop` entries, not
 files copied to the physical desktop (GNOME desktop-icon support is optional).
 The included icon is original artwork, not Blizzard or Archon branding.
+Icon names change with the artwork to avoid stale desktop caches. If a running
+window still shows an old icon after updating, close and reopen the launcher.
 
 Archon discovers `C:\Program Files (x86)\World of Warcraft\_retail_` and
 `_forever_` on a fresh profile. Selecting external clients creates symlinks at
@@ -108,7 +110,7 @@ In **External Apps**, select a CurseForge version, then click **Install** and co
 - The Windows installer runs through Proton in the launcher prefix. The vendor's
   download currently contains an older installer; compatibility and updates are
   not guaranteed. If automatic detection fails, use **Locate Windows CurseForge**
-  to select `CurseForge.exe` inside the launcher prefix.
+  in the menu beside CurseForge to select `CurseForge.exe` inside the launcher prefix.
 
 CurseForge downloads use vendor HTTPS without an independently verified
 checksum. In CurseForge, add each WoW game folder manually if it is not detected.
@@ -121,7 +123,7 @@ Proton-CachyOS, launcher-managed UMU, and NVIDIA driver status once per
 scheduled day, around **9 a.m. Pacific time** (PST/PDT).
 If the app is closed, it catches up on the next launch. A failed check is not
 retried automatically until the next scheduled day, and an early catch-up
-prevents another automatic check that day. Use **Utilities > Check
+prevents another automatic check that day. Use **Application menu > Check
 launcher, Proton, UMU and NVIDIA updates** to recheck at any time. Checks do not block
 normal app controls. Errors are shown independently, never as "up to date."
 Only metadata and package indexes are checked automatically, not application
@@ -137,7 +139,7 @@ copy, not a development checkout. As with the installer, the digest verifies
 integrity, not an independent publisher signature.
 
 Compact, dismissible in-app notices show available updates and check failures.
-**Details** opens the full result; **Utilities > View update details** remains
+**Details** opens the full result; **Application menu > View update details** remains
 available after dismissal. Proton and portable UMU updates require confirmation
 and stay user-local. Older Proton versions and game files stay. Portable UMU
 installed before version tracking was added is offered a refresh because its
@@ -182,7 +184,8 @@ distro's tools. Close Windows applications before updating.
 
 ### Utilities and maintenance
 
-The ellipsis menu provides:
+The menus beside Battle.net, Retail, Forever and CurseForge contain actions
+for those items. Application-wide actions are in the header's application menu:
 
 - **Reset Battle.net configs and state:** clears Battle.net user settings,
   login state, Agent data, Blizzard caches and Battle.net-specific registry
@@ -227,6 +230,26 @@ and UMU-style prefixes under `~/Games/` and `~/Games/umu/`. These are bounded
 standard-location scans, not a recursive scan of every disk. Use **Browse** for
 custom locations. For a legacy root-level executable, select its WoW/Forever
 edition in the picker.
+
+For a Windows disk, choose **Windows drives...** and select an NTFS volume.
+Unmounted volumes are mounted read-only only after confirmation, potentially
+with a system authorization prompt. Already-mounted volumes are scanned as
+they are; the launcher does not remount them. The search checks common WoW,
+Games, Blizzard and Program Files locations. Use **Browse** for custom paths.
+Locked BitLocker volumes must be unlocked separately. A drive mounted by the
+launcher remains mounted until you unmount it. Shut Windows down fully rather
+than leaving it hibernated or in Fast Startup to avoid inconsistent files.
+
+Select an installation and choose **Copy into launcher** to copy every edition,
+shared Data, settings and addons into managed storage without moving or deleting
+the source. The copy needs enough free space and is never merged with an
+existing destination. Afterwards, use Battle.net's **Locate Game** if required.
+To avoid a copied game silently depending on its original files, installs
+containing symbolic links cannot be copied.
+`lsblk` is required for drive detection; read-only mounting also requires
+`udisksctl` and `findmnt`; safe copying requires `find` (findutils). If drive
+tools are unavailable, mount the drive manually and use **Browse**. The app
+does not install these tools automatically.
 
 Choose **Use existing files** to update shortcuts and Archon paths without moving
 the install, or **Move into launcher** to preview and confirm relocation.
@@ -300,7 +323,7 @@ gjs -m src/main.js --test-update-notifications=ubuntu
 
 Scenarios: `launcher`, `proton`, `umu`, `ubuntu`, `arch`, `fedora`, `up-to-date`, and `errors`.
 Previews are visibly marked, skip network checks, and disable software
-installation, launches and maintenance. Recheck from Utilities to repeat them.
+installation, launches and maintenance. Recheck from the application menu to repeat them.
 These developer flags are intentionally absent from normal command-line help.
 
 In VS Code, use **Terminal > Run Task** and select a **Toasts** preview task.

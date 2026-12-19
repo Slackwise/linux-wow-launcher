@@ -146,7 +146,7 @@ if command -v gjs >/dev/null && gjs -c 'imports.gi.versions.Gtk="4.0"; imports.g
     run_real_installer() {
         PATH="$fixture/bin" HOME="$fixture/home" GIO_USE_VFS=local \
             XDG_DATA_HOME="$fixture/data" XDG_CONFIG_HOME="$fixture/config" \
-            /bin/bash "$source_dir/install.sh" --from-source="$source_dir"
+            /bin/bash "$source_dir/install.sh" --from-source="${1:-$source_dir}"
     }
     run_real_installer >/dev/null
     root="$fixture/data/linux-wow-launcher"
@@ -164,6 +164,20 @@ if command -v gjs >/dev/null && gjs -c 'imports.gi.versions.Gtk="4.0"; imports.g
         "$root/games/user-data" "$root/prefix/user-data" "$root/backups/user-data" "$fixture/config/linux-wow-launcher/settings.json")
     [[ $output == *'All required dependencies are already available; no packages will be installed.'* ]]
     [[ $before == "$after" ]]
+    original_icon=$(sed -n 's/^Icon=//p' "$desktop")
+    [[ -f "$fixture/data/icons/hicolor/scalable/apps/$original_icon.svg" ]]
+    mkdir -p "$fixture/alternate"
+    cp -r "$source_dir/src" "$source_dir/data" "$source_dir/bin" "$source_dir/scripts" \
+        "$source_dir/LICENSE" "$fixture/alternate/"
+    printf '\n' >> "$fixture/alternate/data/io.github.Slackwise.LinuxWoWLauncher.svg"
+    printf '[Desktop Entry]\nType=Application\nIcon=%s\n' "$original_icon" > \
+        "$fixture/data/applications/io.github.Slackwise.LinuxWoWLauncher.battlenet.desktop"
+    run_real_installer "$fixture/alternate" >/dev/null
+    updated_icon=$(sed -n 's/^Icon=//p' "$desktop")
+    [[ $original_icon != "$updated_icon" ]]
+    cmp "$fixture/alternate/data/io.github.Slackwise.LinuxWoWLauncher.svg" \
+        "$fixture/data/icons/hicolor/scalable/apps/$updated_icon.svg"
+    grep -Fx "Icon=$updated_icon" "$fixture/data/applications/io.github.Slackwise.LinuxWoWLauncher.battlenet.desktop"
     if command -v desktop-file-validate >/dev/null; then
         desktop-file-validate "$desktop"
     fi

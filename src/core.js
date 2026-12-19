@@ -4,6 +4,7 @@ import {detectDistro} from './distros/index.js';
 import {authorization} from './system.js';
 import {CurseForge} from './curseforge.js';
 import {SelfUpdate} from './self-update.js';
+import {WindowsDrives} from './windows-drives.js';
 
 export const APP_ID = 'io.github.Slackwise.LinuxWoWLauncher';
 export const ROOT = GLib.build_filenamev([GLib.get_user_data_dir(), 'linux-wow-launcher']);
@@ -63,16 +64,57 @@ export function desktopQuote(value) {
     return `"${value.replace(/\\/g, '\\\\\\\\').replace(/(["`$])/g, '\\\\$1').replace(/%/g, '%%')}"`;
 }
 
+function iconSource() {
+    return Gio.File.new_for_uri(import.meta.url).get_parent().get_parent()
+        .get_child('data').get_child(`${APP_ID}.svg`);
+}
+
+export function launcherIconName() {
+    const [, bytes] = GLib.file_get_contents(iconSource().get_path());
+    const digest = GLib.compute_checksum_for_data(GLib.ChecksumType.SHA256, bytes);
+    return `${APP_ID}-${digest.slice(0, 12)}`;
+}
+
+function installVersionedIcon() {
+    const icons = path(GLib.get_user_data_dir(), 'icons', 'hicolor', 'scalable', 'apps');
+    GLib.mkdir_with_parents(icons, 0o755);
+    const name = launcherIconName();
+    const destination = Gio.File.new_for_path(path(icons, `${name}.svg`));
+    if (!destination.query_exists(null))
+        iconSource().copy(destination, Gio.FileCopyFlags.NONE, null, null);
+    return name;
+}
+
 export function installLauncherDesktop(bin) {
     const applications = path(GLib.get_user_data_dir(), 'applications');
     const icons = path(GLib.get_user_data_dir(), 'icons', 'hicolor', 'scalable', 'apps');
     GLib.mkdir_with_parents(applications, 0o755);
-    GLib.mkdir_with_parents(icons, 0o755);
-    const icon = Gio.File.new_for_uri(import.meta.url).get_parent().get_parent()
-        .get_child('data').get_child(`${APP_ID}.svg`);
-    icon.copy(Gio.File.new_for_path(path(icons, `${APP_ID}.svg`)), Gio.FileCopyFlags.OVERWRITE, null, null);
+    const name = installVersionedIcon();
+    iconSource().copy(Gio.File.new_for_path(path(icons, `${APP_ID}.svg`)), Gio.FileCopyFlags.OVERWRITE, null, null);
     GLib.file_set_contents(path(applications, `${APP_ID}.desktop`),
-        `[Desktop Entry]\nType=Application\nName=Linux WoW Launcher\nComment=Battle.net, World of Warcraft and Archon with Proton-CachyOS\nExec=/usr/bin/env ${desktopQuote(bin)}\nIcon=${APP_ID}\nTerminal=false\nCategories=Game;\nStartupNotify=true\n`);
+        `[Desktop Entry]\nType=Application\nName=Linux WoW Launcher\nComment=Battle.net, World of Warcraft and Archon with Proton-CachyOS\nExec=/usr/bin/env ${desktopQuote(bin)}\nIcon=${name}\nTerminal=false\nCategories=Game;\nStartupNotify=true\n`);
+    const enumerator = Gio.File.new_for_path(applications).enumerate_children(
+        'standard::name,standard::type', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+    try {
+        let info;
+        while ((info = enumerator.next_file(null))) {
+            const filename = info.get_name();
+            if (info.get_file_type() !== Gio.FileType.REGULAR || !filename.startsWith(`${APP_ID}.`) || !filename.endsWith('.desktop'))
+                continue;
+            const kind = filename.slice(APP_ID.length + 1, -'.desktop'.length);
+            if (!isWowKind(kind) && !['battlenet', 'archon', 'curseforge-native', 'curseforge-appimage', 'curseforge-windows'].includes(kind))
+                continue;
+            const target = path(applications, filename);
+            const [, bytes] = GLib.file_get_contents(target);
+            const contents = new TextDecoder().decode(bytes);
+            const updated = /^Icon=.*$/m.test(contents) ?
+                contents.replace(/^Icon=.*$/m, `Icon=${name}`) : `${contents.trimEnd()}\nIcon=${name}\n`;
+            if (updated !== contents)
+                GLib.file_set_contents(target, updated);
+        }
+    } finally {
+        enumerator.close(null);
+    }
 }
 
 export function selectAsset(release, kind) {
@@ -154,6 +196,7 @@ export class Launcher {
         this.bin = path(GLib.get_home_dir(), '.local', 'bin', 'linux-wow-launcher');
         this.curseforge = new CurseForge(this, ROOT);
         this.selfUpdate = new SelfUpdate(this, ROOT, installLauncherDesktop);
+        this.windowsDrives = new WindowsDrives(this);
         GLib.mkdir_with_parents(ROOT, 0o700);
     }
 
@@ -667,16 +710,7 @@ export class Launcher {
             if (exists(plan.source))
                 throw new Error('The destination appeared during the move; no files were overwritten.');
         } else {
-            try {
-                await this.run(['cp', '-a', '--reflink=auto', '--', plan.source, staging]);
-                this.describeWowInstall(staging, 'Copied install', rootKind);
-                await this.run(['mv', '-T', '--no-clobber', '--', staging, plan.destination]);
-                if (exists(staging))
-                    throw new Error('The destination appeared during the copy; the source is unchanged.');
-            } finally {
-                if (exists(staging))
-                    await this.run(['rm', '-rf', '--', staging]);
-            }
+            await this.copyWowTree(plan, staging, rootKind);
         }
         const previous = {...this.settings};
         try {
@@ -695,6 +729,46 @@ export class Launcher {
         Gio.File.new_for_path(plan.source).make_symbolic_link(plan.destination, null);
         this.shortcuts();
         this.report(`WoW moved to ${plan.destination}. A symlink remains at ${plan.source}. In Battle.net, use Locate Game if it asks for the install location.`);
+        return plan;
+    }
+
+    async copyWowTree(plan, staging, rootKind, find = null) {
+        try {
+            await this.run(['cp', '-a', '--reflink=auto', '--', plan.source, staging]);
+            this.describeWowInstall(staging, 'Copied install', rootKind);
+            if (find)
+                await this.checkWowCopyLinks(staging, find);
+            await this.run(['mv', '-T', '--no-clobber', '--', staging, plan.destination]);
+            if (exists(staging))
+                throw new Error('The destination appeared during the copy; the source is unchanged.');
+        } finally {
+            if (exists(staging))
+                await this.run(['rm', '-rf', '--', staging]);
+        }
+    }
+
+    async checkWowCopyLinks(folder, find) {
+        if ((await this.run([find, folder, '-type', 'l', '-print', '-quit'])).length)
+            throw new Error('This install contains symbolic links. Copying it could leave the new install dependent on the original; use an install without links.');
+    }
+
+    async copyWowInstall(folder, rootKind = 'wow') {
+        const find = this.findProgram('find');
+        if (!find)
+            throw new Error('Copying WoW safely requires find. Install findutils and retry.');
+        const plan = await this.planWowMove(folder, rootKind);
+        await this.checkWowCopyLinks(plan.source, find);
+        GLib.mkdir_with_parents(GLib.path_get_dirname(plan.destination), 0o700);
+        const staging = `${plan.destination}.staging-${GLib.uuid_string_random()}`;
+        this.report(`Copying ${plan.source} to ${plan.destination}. Large installs may take time.`);
+        await this.copyWowTree(plan, staging, rootKind, find);
+        try {
+            this.setClients(this.describeWowInstall(plan.destination, 'Copied install', rootKind).clients);
+        } catch (error) {
+            await this.run(['rm', '-rf', '--', plan.destination]);
+            throw error;
+        }
+        this.report(`WoW copied to ${plan.destination}. The original files were not moved or deleted. In Battle.net, use Locate Game if needed.`);
         return plan;
     }
 
@@ -918,16 +992,20 @@ export class Launcher {
         const previous = {...this.settings};
         Object.assign(this.settings, clients);
         let rollback;
+        let saved = false;
         try {
             rollback = this.configureArchon();
             writeJson(CONFIG, this.settings);
+            saved = true;
+            this.shortcuts();
         } catch (error) {
             this.settings = previous;
             if (rollback)
                 rollback();
+            if (saved)
+                writeJson(CONFIG, previous);
             throw error;
         }
-        this.shortcuts();
     }
 
     executable(kind) {
@@ -960,6 +1038,7 @@ export class Launcher {
         const data = GLib.get_user_data_dir();
         const applications = path(data, 'applications');
         const config = path(GLib.get_user_config_dir(), 'linux-wow-launcher');
+        const icons = path(data, 'icons', 'hicolor', 'scalable', 'apps');
         const dataTargets = [];
         if (removeData) {
             dataTargets.push(...['proton', 'umu', 'prefix', 'games', 'backups', 'curseforge', 'proton.json', 'archon.json']
@@ -977,7 +1056,9 @@ export class Launcher {
                 .map(suffix => path(applications, `${APP_ID}${suffix}.desktop`)),
             ...this.children(applications).filter(name => name.startsWith(`${APP_ID}.wow-`) && /^[-a-z0-9_.]+\.desktop$/i.test(name))
                 .map(name => path(applications, name)),
-            path(data, 'icons', 'hicolor', 'scalable', 'apps', `${APP_ID}.svg`),
+            path(icons, `${APP_ID}.svg`),
+            ...this.children(icons).filter(name => name.startsWith(`${APP_ID}-`) &&
+                /^[a-f0-9]{12}\.svg$/.test(name.slice(APP_ID.length + 1))).map(name => path(icons, name)),
             this.bin,
             path(ROOT, 'app'),
         ];
@@ -1024,6 +1105,7 @@ export class Launcher {
     shortcuts() {
         const applications = path(GLib.get_user_data_dir(), 'applications');
         GLib.mkdir_with_parents(applications, 0o755);
+        const iconName = installVersionedIcon();
         const labels = {battlenet: 'Battle.net', wow: 'World of Warcraft', forever: 'World of Warcraft Forever', archon: 'Archon'};
         for (const mode of this.curseforge.modes())
             labels[`curseforge-${mode.id}`] = `CurseForge (${mode.label})`;
@@ -1047,7 +1129,7 @@ export class Launcher {
                     Gio.File.new_for_path(filename).delete(null);
                 continue;
             }
-            const content = `[Desktop Entry]\nType=Application\nName=${label}\nExec=/usr/bin/env ${desktopQuote(this.bin)} --launch ${kind}\nIcon=${APP_ID}\nTerminal=false\nCategories=Game;\n`;
+            const content = `[Desktop Entry]\nType=Application\nName=${label}\nExec=/usr/bin/env ${desktopQuote(this.bin)} --launch ${kind}\nIcon=${iconName}\nTerminal=false\nCategories=Game;\n`;
             GLib.file_set_contents(path(applications, `${APP_ID}.${kind}.desktop`), content);
         }
     }

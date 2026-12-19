@@ -7,7 +7,7 @@ GLib.mkdir_with_parents(home, 0o700);
 GLib.setenv('HOME', home, true);
 GLib.setenv('XDG_DATA_HOME', `${home}/.local/share`, true);
 GLib.setenv('XDG_CONFIG_HOME', `${home}/.config`, true);
-const {Launcher, ROOT, APP_ID, exists, readJson, stripBattleNetRegistry} = await import('../src/core.js');
+const {Launcher, ROOT, APP_ID, exists, launcherIconName, readJson, stripBattleNetRegistry} = await import('../src/core.js');
 
 function assert(condition, message) {
     if (!condition)
@@ -45,6 +45,52 @@ let failure = false;
 await Promise.resolve().then(async () => {
     assert(GLib.get_home_dir() === home && ROOT.startsWith(home), 'Tests must use isolated user directories');
     const backend = new Launcher();
+    const windows = `${temporary}/Windows drive`;
+    const windowsGame = install(`${windows}/Games/Blizzard Entertainment/World of Warcraft`,
+        ['_retail_', '_classic_', '_forever_']);
+    install(`${windows}/Custom library/World of Warcraft`, ['_retail_']);
+    const drives = new Launcher();
+    const driveCalls = [];
+    let mounted = false;
+    let mountOptions = 'ro,relatime';
+    const driveRun = drives.run.bind(drives);
+    drives.findProgram = name => ['lsblk', 'udisksctl', 'findmnt'].includes(name) ? `/usr/bin/${name}` : null;
+    drives.run = async argv => {
+        driveCalls.push(argv);
+        if (argv[0] === 'lsblk')
+            return JSON.stringify({blockdevices: [{path: '/dev/test', type: 'disk', children: [
+                {path: '/dev/test1', type: 'part', fstype: 'ntfs', label: 'Windows', size: '1T',
+                    mountpoints: mounted ? [windows] : [null]},
+                {path: '/dev/test2', type: 'part', fstype: 'vfat', mountpoints: [null]},
+            ]}]});
+        if (argv[0] === 'udisksctl') {
+            mounted = true;
+            return '';
+        }
+        if (argv[0] === 'findmnt')
+            return mountOptions;
+        return driveRun(argv);
+    };
+    const volumes = await drives.windowsDrives.volumes();
+    assert(volumes.length === 1 && volumes[0].mountpoints.length === 0 &&
+        !driveCalls.some(argv => argv[0] === 'udisksctl'), 'Volume discovery must not mount disks');
+    const windowsVolume = await drives.windowsDrives.mountReadOnly(volumes[0]);
+    assert(driveCalls.some(argv => argv.join(' ') === 'udisksctl mount --block-device /dev/test1 --options ro'),
+        'Explicit mounting must request read-only access');
+    const windowsInstalls = await drives.windowsDrives.findInstalls(windowsVolume);
+    assert(windowsInstalls.length === 1 && windowsInstalls[0].root === windowsGame &&
+        windowsInstalls[0].clients['wow-classic'], 'Windows scanning must find standard folders and all editions, not scan arbitrary locations');
+    await rejects(() => drives.windowsDrives.mountReadOnly(windowsVolume), 'already mounted');
+    mounted = false;
+    mountOptions = 'rw,relatime';
+    await rejects(() => drives.windowsDrives.mountReadOnly(volumes[0]), 'not mounted read-only');
+    const externalFolder = `${temporary}/outside-volume`;
+    GLib.mkdir_with_parents(externalFolder, 0o700);
+    Gio.File.new_for_path(`${windows}/Blizzard`).make_symbolic_link(externalFolder, null);
+    await rejects(() => drives.windowsDrives.findInstalls(windowsVolume), 'outside the selected Windows volume');
+    Gio.File.new_for_path(`${windows}/Blizzard`).delete(null);
+    drives.findProgram = () => null;
+    await rejects(() => drives.windowsDrives.volumes(), 'requires lsblk');
     const steam = `${home}/.local/share/Steam`;
     const native = install(`${steam}/steamapps/compatdata/123/pfx/drive_c/Program Files (x86)/World of Warcraft`,
         ['_retail_', '_forever_', '_classic_', '_classic_era_', '_retail_ptr_', '_future_']);
@@ -126,6 +172,43 @@ await Promise.resolve().then(async () => {
     await rejects(() => backend.installBattleNet(true), 'download unavailable');
     assert(text(battle) === 'fresh launcher', 'Failed download must not destroy the existing launcher');
 
+    const sourceCopy = install(`${temporary}/copy-source`, ['_forever_', '_classic_']);
+    file(`${sourceCopy}/_classic_/Interface/AddOns/Test/addon.lua`, 'addon');
+    const copyPlan = await backend.copyWowInstall(sourceCopy);
+    assert(!GLib.file_test(sourceCopy, GLib.FileTest.IS_SYMLINK) && text(`${sourceCopy}/Data/data.bin`) === 'shared game data' &&
+        text(`${copyPlan.destination}/_classic_/Interface/AddOns/Test/addon.lua`) === 'addon',
+    'Copy must retain the source and include shared data, editions and addons');
+    assert(backend.clientExe('wow-classic') === `${copyPlan.destination}/_classic_/Wow.exe`, 'Copy must register copied clients');
+    await rejects(() => backend.copyWowInstall(sourceCopy), 'Destination already exists');
+    await backend.deleteWowFiles('forever', copyPlan.destination);
+    assert(exists(`${sourceCopy}/Data/data.bin`), 'Deleting the copy must preserve the Windows source');
+    backend.run = async argv => {
+        if (argv[0] === 'cp') {
+            file(`${argv.at(-1)}/partial`, 'partial copy');
+            throw new Error('simulated copy failure');
+        }
+        return realRun(argv);
+    };
+    await rejects(() => backend.copyWowInstall(sourceCopy), 'simulated copy failure');
+    backend.run = realRun;
+    assert(exists(`${sourceCopy}/Data/data.bin`) &&
+        !backend.children(`${ROOT}/games`).some(name => name.includes('.staging-')),
+    'Interrupted copies must clean their staging directory without modifying the source');
+    Gio.File.new_for_path(`${sourceCopy}/Data/linked`).make_symbolic_link(`${temporary}/outside-volume`, null);
+    await rejects(() => backend.copyWowInstall(sourceCopy), 'contains symbolic links');
+    assert(exists(`${sourceCopy}/Data/data.bin`) && !exists(`${ROOT}/games/World of Warcraft`),
+        'Copies with symbolic links must not publish a source-dependent installation');
+    Gio.File.new_for_path(`${sourceCopy}/Data/linked`).delete(null);
+    const originalSettings = {...backend.settings};
+    const shortcutMethod = backend.shortcuts;
+    backend.shortcuts = () => { throw new Error('simulated shortcut failure'); };
+    await rejects(() => backend.copyWowInstall(sourceCopy), 'simulated shortcut failure');
+    backend.shortcuts = shortcutMethod;
+    assert(!exists(`${ROOT}/games/World of Warcraft`) && exists(`${sourceCopy}/Data/data.bin`) &&
+        JSON.stringify(backend.settings) === JSON.stringify(originalSettings) &&
+        JSON.stringify(readJson(`${home}/.config/linux-wow-launcher/settings.json`)) === JSON.stringify(originalSettings),
+    'Failed copy registration must restore settings and preserve the source');
+
     const moved = await backend.moveWowInstall(`${native}/_retail_`);
     assert(GLib.file_test(native, GLib.FileTest.IS_SYMLINK), 'Move must leave a symlink at the old path');
     assert(text(`${moved.destination}/Data/data.bin`) === 'shared game data', 'Move must include shared game data');
@@ -166,6 +249,9 @@ await Promise.resolve().then(async () => {
     backend.recreateShortcuts();
     assert(exists(`${home}/.local/share/applications/${APP_ID}.desktop`), 'Recreation must restore the main launcher entry');
     assert(exists(`${home}/.local/share/icons/hicolor/scalable/apps/${APP_ID}.svg`), 'Recreation must restore actual artwork');
+    const versionedIcon = `${home}/.local/share/icons/hicolor/scalable/apps/${launcherIconName()}.svg`;
+    assert(exists(versionedIcon) && text(`${home}/.local/share/applications/${APP_ID}.desktop`).includes(`Icon=${launcherIconName()}\n`),
+        'Desktop entries must refer to the current artwork by its cache-safe name');
     const deleteRoot = await backend.wowInstallRoot('wow');
     await backend.deleteWowFiles('wow', deleteRoot);
     assert(!exists(moved.destination) && exists(backup), 'Deleting games must preserve settings backups');
@@ -205,7 +291,7 @@ await Promise.resolve().then(async () => {
     await backend.uninstall(false, false);
     assert(!exists(`${ROOT}/app`) && !exists(backend.bin), 'App-only uninstall must remove app and command');
     assert(!exists(`${home}/.local/share/applications/${APP_ID}.desktop`) &&
-        !exists(`${home}/.local/share/icons/hicolor/scalable/apps/${APP_ID}.svg`),
+        !exists(`${home}/.local/share/icons/hicolor/scalable/apps/${APP_ID}.svg`) && !exists(versionedIcon),
     'App-only uninstall must remove launcher desktop entries and icon');
     assert(exists(managedGame) && exists(config) && exists(sharedRuntime) && exists(backup),
         'App-only uninstall must retain managed data, settings, backups and shared runtime');

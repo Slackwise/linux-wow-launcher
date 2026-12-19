@@ -1,7 +1,7 @@
 import Gtk from 'gi://Gtk?version=4.0';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import {APP_ID, ROOT, Launcher, isWowTestClient, wowEditionGroup, startProcess, finishProcess} from './core.js';
+import {APP_ID, ROOT, Launcher, isWowTestClient, launcherIconName, wowEditionGroup, startProcess, finishProcess} from './core.js';
 import {DriverUpdates} from './drivers.js';
 import {notificationPreview, publishUpdateNotifications} from './notifications.js';
 import {runUpdateChecks, UpdateSchedule} from './update-schedule.js';
@@ -27,6 +27,7 @@ let busy = false;
 const controls = [];
 const launchControls = [];
 const maintenanceActions = [];
+const itemActions = [];
 const running = new Set();
 let drivers;
 let checkingUpdates = false;
@@ -62,10 +63,10 @@ function report(message) {
         status.set_label(message);
 }
 
-function confirm(title, detail, acceptLabel = 'Continue') {
+function confirm(title, detail, acceptLabel = 'Continue', parent = window) {
     Gtk.init();
     const dialog = new Gtk.MessageDialog({
-        transient_for: window ?? null, modal: true,
+        transient_for: parent ?? null, modal: true,
         message_type: Gtk.MessageType.QUESTION,
         text: title, secondary_text: detail,
     });
@@ -129,6 +130,8 @@ function refresh() {
     for (const [action, kind] of maintenanceActions)
         action.set_enabled(!preview && !busy && !running.size &&
             (action.get_name() !== 'uninstall' || !checkingUpdates) && (!kind || Boolean(launcher.executable(kind))));
+    for (const action of itemActions)
+        action.set_enabled(!preview && !busy);
     checkUpdatesAction?.set_enabled(!busy && !checkingUpdates);
     launcherUpdateButton?.set_sensitive(!preview && !busy && !checkingUpdates && Boolean(launcherCheck?.updateAvailable));
     protonUpdateButton?.set_sensitive(!preview && !busy && !running.size && !checkingUpdates && Boolean(protonCheck?.updateAvailable));
@@ -437,6 +440,48 @@ function chooseFolder(parent) {
     });
 }
 
+async function chooseWindowsVolume(parent, statusLabel) {
+    report('Checking Windows-compatible NTFS drives...');
+    const volumes = await launcher.windowsDrives.volumes();
+    if (!volumes.length) {
+        const message = 'No NTFS drives were detected. Use Browse for a manually mounted or custom location.';
+        statusLabel.set_label(message);
+        report(message);
+        return null;
+    }
+    const dialog = new Gtk.Dialog({title: 'Windows drives', transient_for: parent, modal: true, default_width: 600});
+    dialog.add_button('Cancel', Gtk.ResponseType.CANCEL);
+    dialog.add_button('Select drive', Gtk.ResponseType.ACCEPT);
+    dialog.set_default_response(Gtk.ResponseType.CANCEL);
+    const content = dialog.get_content_area();
+    content.set_margin_start(16);
+    content.set_margin_end(16);
+    content.set_margin_top(16);
+    content.set_margin_bottom(16);
+    content.set_spacing(12);
+    content.append(new Gtk.Label({label: 'Select a Windows NTFS volume. Unmounted drives require confirmation before a read-only mount.',
+        xalign: 0, wrap: true}));
+    const dropdown = Gtk.DropDown.new_from_strings(volumes.map(volume =>
+        `${volume.label} | ${volume.size} | ${volume.device} | ${volume.mountpoints.length ? volume.mountpoints.join(', ') : 'Not mounted'}`));
+    content.append(dropdown);
+    const selected = await new Promise(resolve => {
+        dialog.connect('response', (_dialog, response) => {
+            resolve(response === Gtk.ResponseType.ACCEPT ? volumes[dropdown.get_selected()] : null);
+            dialog.destroy();
+        });
+        dialog.present();
+    });
+    if (!selected)
+        return null;
+    if (selected.mountpoints.length)
+        return selected;
+    if (!await confirm('Mount Windows drive read-only?',
+        `${selected.label} (${selected.device}, ${selected.size}) will be mounted read-only to find WoW. System authorization may be required. The drive remains mounted until you unmount it.`, 'Mount read-only', parent))
+        return null;
+    report(`Mounting ${selected.device} read-only...`);
+    return launcher.windowsDrives.mountReadOnly(selected);
+}
+
 async function chooseInstall() {
     report('Searching Steam, Faugus and UMU prefixes for WoW...');
     const candidates = await launcher.discoverWowInstalls();
@@ -446,8 +491,10 @@ async function chooseInstall() {
     });
     dialog.add_button('Cancel', Gtk.ResponseType.CANCEL);
     dialog.add_button('Browse...', 1001);
+    dialog.add_button('Windows drives...', 1002);
     dialog.add_button('Use existing files', Gtk.ResponseType.APPLY);
     dialog.add_button('Move into launcher', Gtk.ResponseType.ACCEPT);
+    dialog.add_button('Copy into launcher', 1003);
     dialog.set_default_response(Gtk.ResponseType.CANCEL);
     const content = dialog.get_content_area();
     content.set_spacing(12);
@@ -456,9 +503,11 @@ async function chooseInstall() {
     content.set_margin_top(16);
     content.set_margin_bottom(16);
     content.append(new Gtk.Label({
-        label: 'Select an install root. Moving includes all editions and shared Data. Browse if no install was detected.',
+        label: 'Select an install root. Copying or moving includes all editions and shared Data. Use Windows drives to find or mount NTFS volumes, or Browse for custom locations.',
         wrap: true, xalign: 0,
     }));
+    const searchStatus = new Gtk.Label({label: '', wrap: true, xalign: 0});
+    content.append(searchStatus);
     const legacy = Gtk.DropDown.new_from_strings(['Root-level client: World of Warcraft', 'Root-level client: WoW Forever']);
     content.append(legacy);
     const list = new Gtk.ListBox({selection_mode: Gtk.SelectionMode.SINGLE});
@@ -476,9 +525,11 @@ async function chooseInstall() {
     };
     candidates.forEach(add);
     const update = () => {
-        const selected = Boolean(list.get_selected_row());
-        dialog.set_response_sensitive(Gtk.ResponseType.APPLY, selected);
-        dialog.set_response_sensitive(Gtk.ResponseType.ACCEPT, selected);
+        const row = list.get_selected_row();
+        const selected = row ? candidates[row.get_index()] : null;
+        dialog.set_response_sensitive(Gtk.ResponseType.APPLY, Boolean(selected && !selected.windows));
+        dialog.set_response_sensitive(Gtk.ResponseType.ACCEPT, Boolean(selected && !selected.windows));
+        dialog.set_response_sensitive(1003, Boolean(selected));
     };
     list.connect('row-selected', update);
     update();
@@ -495,14 +546,47 @@ async function chooseInstall() {
                     }
                     return;
                 }
+                if (response === 1002) {
+                    for (const id of [1001, 1002, 1003, Gtk.ResponseType.APPLY, Gtk.ResponseType.ACCEPT, Gtk.ResponseType.CANCEL])
+                        dialog.set_response_sensitive(id, false);
+                    dialog.set_deletable(false);
+                    try {
+                        const volume = await chooseWindowsVolume(dialog, searchStatus);
+                        if (volume) {
+                            report(`Searching ${volume.label} for WoW...`);
+                            const found = await launcher.windowsDrives.findInstalls(volume);
+                            for (const candidate of found) {
+                                const existing = candidates.findIndex(item => item.root === candidate.root);
+                                if (existing >= 0) {
+                                    candidates[existing].windows = true;
+                                    list.select_row(list.get_row_at_index(existing));
+                                } else {
+                                    candidate.windows = true;
+                                    candidates.push(candidate);
+                                    list.select_row(add(candidate));
+                                }
+                            }
+                            const message = found.length ? `Found ${found.length} Windows WoW installation(s).` :
+                                'No WoW installation found in standard folders. Use Browse for a custom location.';
+                            searchStatus.set_label(message);
+                            report(message);
+                        }
+                    } finally {
+                        for (const id of [1001, 1002, Gtk.ResponseType.CANCEL])
+                            dialog.set_response_sensitive(id, true);
+                        dialog.set_deletable(true);
+                        update();
+                    }
+                    return;
+                }
                 const row = list.get_selected_row();
-                if ([Gtk.ResponseType.APPLY, Gtk.ResponseType.ACCEPT].includes(response) && row) {
+                if ([Gtk.ResponseType.APPLY, Gtk.ResponseType.ACCEPT, 1003].includes(response) && row) {
                     const candidate = candidates[row.get_index()];
                     resolve({
                         candidate: launcher.describeWowInstall(candidate.root, candidate.label,
                             legacy.get_selected() === 1 ? 'forever' : 'wow'),
                         rootKind: legacy.get_selected() === 1 ? 'forever' : 'wow',
-                        move: response === Gtk.ResponseType.ACCEPT,
+                        operation: response === 1003 ? 'copy' : response === Gtk.ResponseType.ACCEPT ? 'move' : 'use',
                     });
                 } else {
                     resolve(null);
@@ -523,12 +607,18 @@ async function locateOrMove() {
         report('Cancelled. No files were changed.');
         return;
     }
-    if (!choice.move) {
+    if (choice.operation === 'use') {
         launcher.setClients(choice.candidate.clients);
         report('Existing WoW files selected. Shortcuts and Archon discovery paths updated.');
         return;
     }
     const plan = await launcher.planWowMove(choice.candidate.root, choice.rootKind);
+    if (choice.operation === 'copy') {
+        if (await confirmMaintenance('Copy this entire WoW install?',
+            `From: ${plan.source}\nTo: ${plan.destination}\n\nAll editions, shared Data, addons and settings will be copied. The source will not be moved or deleted. Installs containing symbolic links cannot be copied. Destinations are never merged or overwritten.`, 'Copy'))
+            await launcher.copyWowInstall(plan.source, choice.rootKind);
+        return;
+    }
     if (await confirmMaintenance('Move this entire WoW install?',
         `From: ${plan.source}\nTo: ${plan.destination}\n\nAll files and editions in this folder will move. A symlink will remain at the old path for existing launchers. Destinations are never merged or overwritten.`, 'Move')) {
         await launcher.moveWowInstall(plan.source, choice.rootKind);
@@ -604,13 +694,15 @@ async function uninstall() {
     app.quit();
 }
 
-function utilitiesMenu() {
-    const menu = new Gio.Menu();
-    const add = (section, name, label, operation, kind) => {
+function menus() {
+    const add = (section, name, label, operation, kind, maintenance = true) => {
         const action = new Gio.SimpleAction({name});
         action.connect('activate', () => perform(operation));
         app.add_action(action);
-        maintenanceActions.push([action, kind]);
+        if (maintenance)
+            maintenanceActions.push([action, kind]);
+        else
+            itemActions.push(action);
         section.append(label, `app.${name}`);
     };
     const battleNet = new Gio.Menu();
@@ -624,28 +716,26 @@ function utilitiesMenu() {
             'Download the latest installer, wipe Battle.net configs/state and remove its launcher binaries. WoW game files and settings are preserved. Complete the new Windows installer.', 'Reinstall'))
             await launcher.installBattleNet(true);
     }, 'battlenet');
-    menu.append_section('Battle.net', battleNet);
-    const games = new Gio.Menu();
-    add(games, 'locate-wow', 'Find, locate or move WoW installs...', locateOrMove);
+    const games = {};
     for (const [kind, label] of [['wow', 'WoW'], ['forever', 'WoW Forever']]) {
-        add(games, `backup-${kind}`, `Back up ${label} settings`, async () => {
+        const game = new Gio.Menu();
+        games[kind] = game;
+        add(game, `select-${kind}`, `Select ${label} .exe...`, () => chooseClient(kind), null, false);
+        add(game, `backup-${kind}`, `Back up ${label} settings`, async () => {
             await launcher.backupWowSettings(kind);
         }, kind);
-        add(games, `restore-${kind}`, `Restore ${label} settings...`, () => restoreSettings(kind), kind);
-        add(games, `delete-${kind}`, `Delete ${label} game files...`, async () => {
+        add(game, `restore-${kind}`, `Restore ${label} settings...`, () => restoreSettings(kind), kind);
+        add(game, `delete-${kind}`, `Delete ${label} game files...`, async () => {
             const root = await launcher.wowInstallRoot(kind);
             if (await confirmMaintenance('Permanently delete this WoW install?',
                 `Folder: ${root}\n\nALL contents of this folder will be deleted, including shared Data, every edition, settings and addons. Back up settings first if needed. Stored settings backups outside this folder are kept. Use Battle.net to install the game again.`, 'Delete files'))
                 await launcher.deleteWowFiles(kind, root);
         }, kind);
     }
-    menu.append_section('World of Warcraft', games);
-    const shortcuts = new Gio.Menu();
-    add(shortcuts, 'recreate-shortcuts', 'Recreate desktop icons', () => launcher.recreateShortcuts());
-    menu.append_section('Shortcuts', shortcuts);
+    const curseforge = new Gio.Menu();
+    add(curseforge, 'locate-curseforge', 'Locate Windows CurseForge...', chooseCurseForge, null, false);
     const application = new Gio.Menu();
-    add(application, 'uninstall', 'Uninstall Linux WoW Launcher...', uninstall);
-    menu.append_section('Application', application);
+    add(application, 'recreate-shortcuts', 'Recreate desktop icons', () => launcher.recreateShortcuts());
     const updates = new Gio.Menu();
     checkUpdatesAction = new Gio.SimpleAction({name: 'check-updates'});
     checkUpdatesAction.connect('activate', () => {
@@ -677,8 +767,28 @@ function utilitiesMenu() {
         if (label)
             updates.append(label, `app.${name}`);
     }
-    menu.append_section('Updates', updates);
-    return new Gtk.MenuButton({icon_name: 'view-more-symbolic', tooltip_text: 'Utilities and maintenance', menu_model: menu});
+    application.append_section(null, updates);
+    const removal = new Gio.Menu();
+    add(removal, 'uninstall', 'Uninstall Linux WoW Launcher...', uninstall);
+    application.append_section(null, removal);
+    return {battleNet, games, curseforge, application};
+}
+
+function menuButton(model, tooltip, icon = 'view-more-symbolic') {
+    const widget = new Gtk.MenuButton({icon_name: icon, tooltip_text: tooltip, menu_model: model});
+    widget.update_property([Gtk.AccessibleProperty.LABEL], [tooltip]);
+    return widget;
+}
+
+function sectionBox() {
+    return new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 8,
+        margin_top: 8, margin_bottom: 8, margin_start: 10, margin_end: 10});
+}
+
+function sectionTitle(label) {
+    const title = new Gtk.Label({label, xalign: 0, hexpand: true});
+    title.add_css_class('heading');
+    return title;
 }
 
 function button(label, operation, kind) {
@@ -772,48 +882,53 @@ app.connect('activate', () => {
     updateSchedule = new UpdateSchedule();
     drivers = new DriverUpdates(launcher);
     window = new Gtk.ApplicationWindow({
-        application: app, title: 'Linux WoW Launcher', default_width: 620, default_height: 460,
+        application: app, title: 'Linux WoW Launcher', default_width: 620,
     });
-    window.set_icon_name(APP_ID);
+    window.set_icon_name(launcherIconName());
+    const menuModels = menus();
+    const header = new Gtk.HeaderBar();
+    const applicationMenu = menuButton(menuModels.application, 'Application menu', 'open-menu-symbolic');
+    header.pack_end(applicationMenu);
+    window.set_titlebar(header);
     const box = new Gtk.Box({
-        orientation: Gtk.Orientation.VERTICAL, spacing: 16,
-        margin_top: 24, margin_bottom: 24, margin_start: 24, margin_end: 24,
+        orientation: Gtk.Orientation.VERTICAL, spacing: 8,
+        margin_top: 12, margin_bottom: 12, margin_start: 16, margin_end: 16,
     });
-    const title = new Gtk.Label({label: 'Linux WoW Launcher', xalign: 0});
-    title.add_css_class('title-1');
-    const heading = new Gtk.Box({spacing: 12});
-    title.set_hexpand(true);
-    heading.append(title);
-    const utilities = utilitiesMenu();
-    heading.append(utilities);
-    box.append(heading);
-    box.append(new Gtk.Label({
-        label: 'User-local Proton-CachyOS | No Steam required', xalign: 0,
-    }));
+    const battleNetFrame = new Gtk.Frame();
+    const battleNetBox = sectionBox();
+    battleNetFrame.set_child(battleNetBox);
     const battleNetRow = new Gtk.Box({spacing: 10});
-    battleNetRow.append(new Gtk.Label({label: 'Battle.net', xalign: 0, hexpand: true}));
+    battleNetRow.append(sectionTitle('Battle.net'));
     battleNetRow.append(button('Install Battle.net', () => launcher.installBattleNet()));
     battleNetRow.append(button('Launch', () => launch('battlenet'), 'battlenet'));
-    box.append(battleNetRow);
+    const battleNetMenu = menuButton(menuModels.battleNet, 'Battle.net actions');
+    battleNetRow.append(battleNetMenu);
+    battleNetBox.append(battleNetRow);
+    box.append(battleNetFrame);
+    const gameFrame = new Gtk.Frame();
+    const gameBox = sectionBox();
+    gameFrame.set_child(gameBox);
     const gameHeading = new Gtk.Box({spacing: 10});
-    const gameTitle = new Gtk.Label({label: 'World of Warcraft', xalign: 0, hexpand: true});
-    gameTitle.add_css_class('heading');
-    gameHeading.append(gameTitle);
+    gameHeading.append(sectionTitle('World of Warcraft'));
     gameHeading.append(button('Find / locate...', locateOrMove));
-    box.append(gameHeading);
-    for (const [label, selectLabel, kind] of [
-        ['Retail', 'Select WoW .exe', 'wow'],
-        ['Forever', 'Select Forever .exe', 'forever'],
+    gameBox.append(gameHeading);
+    const gameMenus = {};
+    const gameRows = {};
+    for (const [label, kind] of [
+        ['Retail', 'wow'],
+        ['Forever', 'forever'],
     ]) {
         const row = new Gtk.Box({spacing: 10});
+        gameRows[kind] = row;
         row.append(new Gtk.Label({label, xalign: 0, hexpand: true}));
-        row.append(button(selectLabel, () => chooseClient(kind)));
         row.append(button('Launch', () => launch(kind), kind));
-        box.append(row);
-        box.append(variantRow(kind === 'wow' ? 'retail' : 'forever', `${label} editions`));
+        gameMenus[kind] = menuButton(menuModels.games[kind], `${label} actions`);
+        row.append(gameMenus[kind]);
+        gameBox.append(row);
+        gameBox.append(variantRow(kind === 'wow' ? 'retail' : 'forever', `${label} editions`));
     }
-    box.append(variantRow('classic', 'Classic'));
-    box.append(variantRow('other', 'Other editions'));
+    gameBox.append(variantRow('classic', 'Classic'));
+    gameBox.append(variantRow('other', 'Other editions'));
     testClientsCheckbox = new Gtk.CheckButton({label: 'Show PTR / Beta clients', active: launcher.settings.showTestClients === true});
     testClientsCheckbox.connect('toggled', () => {
         if (restoringTestClients)
@@ -830,11 +945,11 @@ app.connect('activate', () => {
         refresh();
     });
     controls.push(testClientsCheckbox);
-    box.append(testClientsCheckbox);
-    box.append(variantRow('test', 'PTR / Beta'));
+    gameBox.append(testClientsCheckbox);
+    gameBox.append(variantRow('test', 'PTR / Beta'));
+    box.append(gameFrame);
     const externalApps = new Gtk.Frame({label: 'External Apps'});
-    const externalBox = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 10,
-        margin_top: 12, margin_bottom: 12, margin_start: 12, margin_end: 12});
+    const externalBox = sectionBox();
     externalApps.set_child(externalBox);
     const curseforgeRow = new Gtk.Box({spacing: 10});
     curseforgeRow.append(new Gtk.Label({label: 'CurseForge', xalign: 0}));
@@ -846,10 +961,9 @@ app.connect('activate', () => {
     curseforgeRow.append(button('Install', installCurseForge));
     curseforgeLaunchButton = button('Launch', () => launch(`curseforge-${curseforgeModes[curseforgeDropdown.get_selected()].id}`));
     curseforgeRow.append(curseforgeLaunchButton);
+    const curseforgeMenu = menuButton(menuModels.curseforge, 'CurseForge actions');
+    curseforgeRow.append(curseforgeMenu);
     externalBox.append(curseforgeRow);
-    const locateCurseForge = button('Locate Windows CurseForge...', chooseCurseForge);
-    locateCurseForge.set_halign(Gtk.Align.END);
-    externalBox.append(locateCurseForge);
     const archonRow = new Gtk.Box({spacing: 10});
     archonRow.append(new Gtk.Label({label: 'Archon (Windows)', xalign: 0, hexpand: true}));
     archonRow.append(button('Install / update Archon', () => launcher.installArchon()));
@@ -869,14 +983,36 @@ app.connect('activate', () => {
     box.append(umuNotice.bar);
     box.append(driverNotice.bar);
     status = new Gtk.Label({
-        label: preview ? 'Notification preview only. No downloads or system changes. Recheck from Utilities to repeat the toasts.' :
+        label: preview ? 'Notification preview only. No downloads or system changes. Recheck from the application menu to repeat the toasts.' :
             'Ready. Install Battle.net to get started. Downloads happen only when requested.',
         xalign: 0, wrap: true, selectable: true, vexpand: true, valign: Gtk.Align.END,
     });
+    status.add_css_class('dim-label');
     box.append(status);
-    const scroll = new Gtk.ScrolledWindow({hscrollbar_policy: Gtk.PolicyType.NEVER, vscrollbar_policy: Gtk.PolicyType.AUTOMATIC});
+    const scroll = new Gtk.ScrolledWindow({hscrollbar_policy: Gtk.PolicyType.NEVER,
+        vscrollbar_policy: Gtk.PolicyType.AUTOMATIC, propagate_natural_height: true});
     scroll.set_child(box);
     window.set_child(scroll);
+    const adjustment = scroll.get_vadjustment();
+    let previousContentHeight = 0;
+    let resizePending = false;
+    adjustment.connect('changed', () => {
+        const height = adjustment.get_upper();
+        const grew = height > previousContentHeight;
+        previousContentHeight = height;
+        if (!grew || resizePending || !window.get_visible())
+            return;
+        resizePending = true;
+        GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+            resizePending = false;
+            const overflow = adjustment.get_upper() - adjustment.get_page_size();
+            if (overflow > 0 && !window.is_maximized() && !window.is_fullscreen()) {
+                const [width, height] = window.get_default_size();
+                window.set_default_size(width, height + Math.ceil(overflow));
+            }
+            return GLib.SOURCE_REMOVE;
+        });
+    });
     window.connect('close-request', () => {
         if (busy) {
             report('Wait for setup to finish before closing the window.');
@@ -900,18 +1036,61 @@ app.connect('activate', () => {
         GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
             if (!window.get_visible())
                 throw new Error('GTK window did not open.');
+            const adjustment = scroll.get_vadjustment();
+            const monitor = window.get_display().get_monitor_at_surface(window.get_surface());
+            const [, naturalHeight] = box.measure(Gtk.Orientation.VERTICAL, scroll.get_width());
+            print(`Window sizing: content=${naturalHeight}, viewport=${adjustment.get_page_size()}, total=${adjustment.get_upper()}, monitor=${monitor?.get_geometry().height ?? 0}`);
             if (externalApps.get_label() !== 'External Apps' || externalApps.get_child() !== externalBox ||
-                externalBox.get_first_child() !== curseforgeRow || curseforgeRow.get_next_sibling() !== locateCurseForge ||
-                locateCurseForge.get_next_sibling() !== archonRow)
+                externalBox.get_first_child() !== curseforgeRow || curseforgeRow.get_next_sibling() !== archonRow)
                 throw new Error('External Apps must group CurseForge above Archon.');
-            for (const name of ['reset-battlenet', 'reinstall-battlenet', 'locate-wow', 'backup-wow', 'restore-wow', 'delete-wow', 'recreate-shortcuts', 'uninstall', 'check-updates']) {
+            for (const name of ['reset-battlenet', 'reinstall-battlenet', 'select-wow', 'select-forever',
+                'backup-wow', 'restore-wow', 'delete-wow', 'backup-forever', 'restore-forever', 'delete-forever',
+                'locate-curseforge', 'recreate-shortcuts', 'uninstall', 'check-updates']) {
                 if (!app.lookup_action(name))
                     throw new Error(`Utility action is missing: ${name}`);
             }
-            utilities.popup();
-            if (!utilities.get_popover()?.get_visible())
-                throw new Error('Utilities menu did not open.');
+            const menuActions = model => {
+                const actions = [];
+                for (let i = 0; i < model.get_n_items(); i++) {
+                    const action = model.get_item_attribute_value(i, Gio.MENU_ATTRIBUTE_ACTION, null);
+                    if (action)
+                        actions.push(action.deep_unpack());
+                    const section = model.get_item_link(i, Gio.MENU_LINK_SECTION);
+                    if (section)
+                        actions.push(...menuActions(section));
+                }
+                return actions;
+            };
+            for (const [widget, expected, parent] of [
+                [battleNetMenu, ['reset-battlenet', 'reinstall-battlenet'], battleNetRow],
+                [gameMenus.wow, ['select-wow', 'backup-wow', 'restore-wow', 'delete-wow'], gameRows.wow],
+                [gameMenus.forever, ['select-forever', 'backup-forever', 'restore-forever', 'delete-forever'], gameRows.forever],
+                [curseforgeMenu, ['locate-curseforge'], curseforgeRow],
+                [applicationMenu, ['recreate-shortcuts', 'check-updates', 'show-update-details', 'uninstall'], header],
+            ]) {
+                if (!widget.is_ancestor(parent) ||
+                    menuActions(widget.get_menu_model()).join() !== expected.map(name => `app.${name}`).join())
+                    throw new Error(`${widget.get_tooltip_text()} has incorrect actions or placement.`);
+                widget.popup();
+                if (!widget.get_popover()?.get_visible())
+                    throw new Error(`${widget.get_tooltip_text()} did not open.`);
+                widget.popdown();
+            }
             if (!preview) {
+                const originalExecutable = launcher.executable;
+                launcher.executable = kind => kind === 'wow' ? '/fixture/Wow.exe' : originalExecutable.call(launcher, kind);
+                refresh();
+                if (!app.lookup_action('backup-wow').get_enabled() || !app.lookup_action('select-wow').get_enabled() ||
+                    !app.lookup_action('locate-curseforge').get_enabled())
+                    throw new Error('Available item actions must be enabled.');
+                const runningFixture = {};
+                running.add(runningFixture);
+                refresh();
+                if (app.lookup_action('backup-wow').get_enabled() || !app.lookup_action('select-wow').get_enabled())
+                    throw new Error('Running applications must disable maintenance without disabling client selection.');
+                running.delete(runningFixture);
+                launcher.executable = originalExecutable;
+                refresh();
                 const originalVariants = launcher.wowVariants;
                 const originalToggle = launcher.setShowTestClients;
                 const previousTestSetting = launcher.settings.showTestClients;
@@ -974,15 +1153,103 @@ app.connect('activate', () => {
                 if (launcherUpdateButton.get_sensitive() || driverUpdateButton.get_sensitive() || protonUpdateButton.get_sensitive() || umuUpdateButton.get_sensitive())
                     throw new Error('Preview update actions must be disabled.');
                 if (variantGroups.some(group => group.button.get_sensitive()) || curseforgeLaunchButton.get_sensitive() ||
-                    controls.some(control => control.get_sensitive()))
+                    controls.some(control => control.get_sensitive()) || itemActions.some(action => action.get_enabled()))
                     throw new Error('Preview installation, launch and maintenance controls must be disabled.');
                 if (!preview.driver?.plan && driverUpdateButton.get_visible())
                     throw new Error('Advisory-only previews must not show a driver update action.');
                 if (app.lookup_action('uninstall').get_enabled())
                     throw new Error('Preview mode must disable uninstall.');
             }
-            print('GTK window, utility menu and update notices verified.');
-            app.quit();
+            if (!preview) {
+                const originalDiscover = launcher.discoverWowInstalls;
+                const originalDescribe = launcher.describeWowInstall;
+                const originalVolumes = launcher.windowsDrives.volumes;
+                const originalFind = launcher.windowsDrives.findInstalls;
+                const originalMount = launcher.windowsDrives.mountReadOnly;
+                const candidate = {root: '/fixture/World of Warcraft', label: 'Windows fixture',
+                    clients: {wow: '/fixture/World of Warcraft/_retail_/Wow.exe'}};
+                let volumeChecks = 0;
+                let mountRequests = 0;
+                launcher.discoverWowInstalls = async () => [];
+                launcher.describeWowInstall = () => candidate;
+                launcher.windowsDrives.volumes = async () => {
+                    volumeChecks++;
+                    return [{device: '/dev/fixture', label: 'Windows fixture', size: '1T', mountpoints: ['/fixture']}];
+                };
+                launcher.windowsDrives.findInstalls = async () => [candidate];
+                launcher.windowsDrives.mountReadOnly = async () => { mountRequests++; };
+                const idle = () => new Promise(resolve => GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                    resolve();
+                    return GLib.SOURCE_REMOVE;
+                }));
+                const dialogByTitle = title => {
+                    const windows = Gtk.Window.get_toplevels();
+                    return Array.from({length: windows.get_n_items()}, (_, index) => windows.get_item(index))
+                        .find(item => item instanceof Gtk.Dialog && item.get_title() === title);
+                };
+                const checkPicker = async () => {
+                    try {
+                        const choice = chooseInstall();
+                        await idle();
+                        const picker = dialogByTitle('Existing WoW installations');
+                        if (!picker?.get_widget_for_response(1002)?.get_sensitive() || !picker.get_widget_for_response(1003))
+                            throw new Error('Windows drive and copy actions are missing.');
+                        if (volumeChecks || mountRequests)
+                            throw new Error('Windows drives must not be checked or mounted automatically.');
+                        picker.response(1002);
+                        await idle();
+                        const driveDialog = dialogByTitle('Windows drives');
+                        if (!driveDialog)
+                            throw new Error('Windows drive picker did not open.');
+                        driveDialog.response(Gtk.ResponseType.ACCEPT);
+                        await idle();
+                        if (!picker.get_widget_for_response(1003).get_sensitive() ||
+                            picker.get_widget_for_response(Gtk.ResponseType.ACCEPT).get_sensitive() ||
+                            picker.get_widget_for_response(Gtk.ResponseType.APPLY).get_sensitive())
+                            throw new Error('Windows installations must offer copy without move or direct use.');
+                        picker.response(1003);
+                        if ((await choice)?.operation !== 'copy')
+                            throw new Error('Windows picker did not return the copy action.');
+                        launcher.windowsDrives.volumes = async () => [{device: '/dev/fixture', label: 'Windows fixture',
+                            size: '1T', mountpoints: []}];
+                        const cancelled = chooseInstall();
+                        await idle();
+                        const secondPicker = dialogByTitle('Existing WoW installations');
+                        secondPicker.response(1002);
+                        await idle();
+                        dialogByTitle('Windows drives').response(Gtk.ResponseType.ACCEPT);
+                        await idle();
+                        const windows = Gtk.Window.get_toplevels();
+                        const confirmation = Array.from({length: windows.get_n_items()}, (_, index) => windows.get_item(index))
+                            .find(item => item instanceof Gtk.MessageDialog && item.text === 'Mount Windows drive read-only?');
+                        if (!confirmation)
+                            throw new Error('Unmounted Windows drives must request confirmation.');
+                        confirmation.response(Gtk.ResponseType.CANCEL);
+                        await idle();
+                        if (mountRequests)
+                            throw new Error('Declining a Windows mount must not mount the drive.');
+                        secondPicker.response(Gtk.ResponseType.CANCEL);
+                        if (await cancelled)
+                            throw new Error('Cancelling the picker must not select an installation.');
+                    } finally {
+                        launcher.discoverWowInstalls = originalDiscover;
+                        launcher.describeWowInstall = originalDescribe;
+                        launcher.windowsDrives.volumes = originalVolumes;
+                        launcher.windowsDrives.findInstalls = originalFind;
+                        launcher.windowsDrives.mountReadOnly = originalMount;
+                    }
+                };
+                checkPicker().then(() => {
+                    print('GTK window, Windows copy picker and update notices verified.');
+                    app.quit();
+                }, error => {
+                    logError(error);
+                    imports.system.exit(1);
+                });
+            } else {
+                print('GTK window, contextual menus and update notices verified.');
+                app.quit();
+            }
             return GLib.SOURCE_REMOVE;
         });
     } else if (!preview) {
