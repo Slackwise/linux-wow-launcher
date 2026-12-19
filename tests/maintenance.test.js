@@ -175,10 +175,32 @@ await Promise.resolve().then(async () => {
 
     const sourceCopy = install(`${temporary}/copy-source`, ['_forever_', '_classic_']);
     file(`${sourceCopy}/_classic_/Interface/AddOns/Test/addon.lua`, 'addon');
+    file(`${sourceCopy}/_classic_/WTF/Config.wtf`, 'settings');
+    const linkedAddon = `${temporary}/external-addon`;
+    file(`${linkedAddon}/addon.lua`, 'external addon');
+    const settingsLinks = [
+        [`${sourceCopy}/_classic_/Interface/AddOns/Linked`, linkedAddon],
+        [`${sourceCopy}/_classic_/Interface/AddOns/Test/linked.lua`, `${linkedAddon}/addon.lua`],
+        [`${sourceCopy}/_classic_/WTF/broken`, `${temporary}/missing-settings`],
+        [`${sourceCopy}/_forever_/Interface`, linkedAddon],
+        [`${sourceCopy}/_forever_/wtf`, linkedAddon],
+    ];
+    for (const [link, target] of settingsLinks)
+        Gio.File.new_for_path(link).make_symbolic_link(target, null);
     const copyPlan = await backend.copyWowInstall(sourceCopy);
     assert(!GLib.file_test(sourceCopy, GLib.FileTest.IS_SYMLINK) && text(`${sourceCopy}/Data/data.bin`) === 'shared game data' &&
         text(`${copyPlan.destination}/_classic_/Interface/AddOns/Test/addon.lua`) === 'addon',
     'Copy must retain the source and include shared data, editions and addons');
+    assert(text(`${copyPlan.destination}/_classic_/WTF/Config.wtf`) === 'settings',
+        'Regular WTF settings must still be copied');
+    for (const [link] of settingsLinks) {
+        const copied = `${copyPlan.destination}${link.slice(sourceCopy.length)}`;
+        assert(!exists(copied) && !GLib.file_test(copied, GLib.FileTest.IS_SYMLINK) &&
+            GLib.file_test(link, GLib.FileTest.IS_SYMLINK),
+        'Settings links must be omitted without following or changing the source links');
+    }
+    assert(text(`${linkedAddon}/addon.lua`) === 'external addon',
+        'Skipping settings links must not modify their targets');
     assert(backend.clientExe('wow-classic') === `${copyPlan.destination}/_classic_/Wow.exe`, 'Copy must register copied clients');
     await rejects(() => backend.copyWowInstall(sourceCopy), 'Destination already exists');
     await backend.deleteWowFiles('forever', copyPlan.destination);
@@ -195,6 +217,17 @@ await Promise.resolve().then(async () => {
     assert(exists(`${sourceCopy}/Data/data.bin`) &&
         !backend.children(`${ROOT}/games`).some(name => name.includes('.staging-')),
     'Interrupted copies must clean their staging directory without modifying the source');
+    backend.run = async argv => {
+        if (argv.includes('-delete'))
+            throw new Error('simulated settings-link cleanup failure');
+        return realRun(argv);
+    };
+    await rejects(() => backend.copyWowInstall(sourceCopy), 'simulated settings-link cleanup failure');
+    backend.run = realRun;
+    assert(!exists(`${ROOT}/games/World of Warcraft`) &&
+        !backend.children(`${ROOT}/games`).some(name => name.includes('.staging-')) &&
+        GLib.file_test(settingsLinks[0][0], GLib.FileTest.IS_SYMLINK),
+    'Failed link cleanup must not publish an installation or modify the source');
     Gio.File.new_for_path(`${sourceCopy}/Data/linked`).make_symbolic_link(`${temporary}/outside-volume`, null);
     await rejects(() => backend.copyWowInstall(sourceCopy), 'contains symbolic links');
     assert(exists(`${sourceCopy}/Data/data.bin`) && !exists(`${ROOT}/games/World of Warcraft`),

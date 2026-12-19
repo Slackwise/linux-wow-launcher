@@ -821,9 +821,15 @@ export class Launcher {
     async copyWowTree(plan, staging, rootKind, find = null) {
         try {
             await this.run(['cp', '-a', '--reflink=auto', '--', plan.source, staging]);
-            this.describeWowInstall(staging, 'Copied install', rootKind);
-            if (find)
+            const install = this.describeWowInstall(staging, 'Copied install', rootKind);
+            if (find) {
+                const folders = new Set([staging, ...Object.values(install.clients).map(executable => GLib.path_get_dirname(executable))]);
+                for (const folder of folders) {
+                    for (const name of this.children(folder).filter(name => /^(Interface|WTF)$/i.test(name)))
+                        await this.run([find, path(folder, name), '-type', 'l', '-delete']);
+                }
                 await this.checkWowCopyLinks(staging, find);
+            }
             await this.run(['mv', '-T', '--no-clobber', '--', staging, plan.destination]);
             if (exists(staging))
                 throw new Error('The destination appeared during the copy; the source is unchanged.');
@@ -833,8 +839,10 @@ export class Launcher {
         }
     }
 
-    async checkWowCopyLinks(folder, find) {
-        if ((await this.run([find, folder, '-type', 'l', '-print', '-quit'])).length)
+    async checkWowCopyLinks(folder, find, skipSettings = false) {
+        const prune = skipSettings ?
+            ['(', '-iname', 'Interface', '-o', '-iname', 'WTF', ')', '-prune', '-o'] : [];
+        if ((await this.run([find, folder, ...prune, '-type', 'l', '-print', '-quit'])).length)
             throw new Error('This install contains symbolic links. Copying it could leave the new install dependent on the original; use an install without links.');
     }
 
@@ -843,10 +851,10 @@ export class Launcher {
         if (!find)
             throw new Error('Copying WoW safely requires find. Install findutils and retry.');
         const plan = await this.planWowMove(folder, rootKind);
-        await this.checkWowCopyLinks(plan.source, find);
+        await this.checkWowCopyLinks(plan.source, find, true);
         GLib.mkdir_with_parents(GLib.path_get_dirname(plan.destination), 0o700);
         const staging = `${plan.destination}.staging-${GLib.uuid_string_random()}`;
-        this.report(`Copying ${plan.source} to ${plan.destination}. Large installs may take time.`);
+        this.report(`Copying ${plan.source} to ${plan.destination}. Symlinks in Interface and WTF will be skipped. Large installs may take time.`);
         await this.copyWowTree(plan, staging, rootKind, find);
         try {
             this.setClients(this.describeWowInstall(plan.destination, 'Copied install', rootKind).clients);

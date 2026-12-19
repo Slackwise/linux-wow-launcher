@@ -300,8 +300,10 @@ Select an installation and choose **Copy into launcher** to copy every edition,
 shared Data, settings and addons into managed storage without moving or deleting
 the source. The copy needs enough free space and is never merged with an
 existing destination. Afterwards, use Battle.net's **Locate Game** if required.
-To avoid a copied game silently depending on its original files, installs
-containing symbolic links cannot be copied.
+Symlinks in `Interface` and `WTF` (including links to those directories) are
+omitted without following their targets or changing the source. Regular settings
+and addons are still copied. Symlinks elsewhere in the install block copying,
+so the copied game cannot silently depend on its original files.
 `lsblk` is required for drive detection; read-only mounting also requires
 `udisksctl` and `findmnt`; safe copying requires `find` (findutils). If drive
 tools are unavailable, mount the drive manually and use **Browse**. The app
