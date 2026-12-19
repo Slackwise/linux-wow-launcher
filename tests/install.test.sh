@@ -60,6 +60,9 @@ STUB
         [[ -f "$fixture/data/linux-wow-launcher/app/src/distros/$distro.js" ]]
     done
     [[ -f "$fixture/data/linux-wow-launcher/app/data/io.github.Slackwise.LinuxWoWLauncher.svg" ]]
+    for icon in battlenet wow-retail wow-forever wow-classic; do
+        cmp "$source_dir/data/$icon.png" "$fixture/data/linux-wow-launcher/app/data/$icon.png"
+    done
     [[ ! -e "$fixture/data/linux-wow-launcher/proton" ]]
     before=$(wc -l < "$fixture/packages.log")
     output=$(run_installer)
@@ -177,7 +180,7 @@ if command -v gjs >/dev/null && gjs -c 'imports.gi.versions.Gtk="4.0"; imports.g
     [[ $original_icon != "$updated_icon" ]]
     cmp "$fixture/alternate/data/io.github.Slackwise.LinuxWoWLauncher.svg" \
         "$updated_icon"
-    grep -Fx 'Icon=applications-internet' "$fixture/data/applications/io.github.Slackwise.LinuxWoWLauncher.battlenet.desktop"
+    grep -Fx "Icon=$root/app/data/battlenet.png" "$fixture/data/applications/io.github.Slackwise.LinuxWoWLauncher.battlenet.desktop"
     if command -v desktop-file-validate >/dev/null; then
         desktop-file-validate "$desktop"
     fi

@@ -124,14 +124,18 @@ else
     tar -xzf "$temporary/linux-wow-launcher.tar.gz" -C "$temporary" --no-same-owner
     source_dir="$temporary/linux-wow-launcher"
 fi
-if [[ ! -f "$source_dir/src/main.js" || ! -f "$source_dir/src/core.js" || ! -f "$source_dir/bin/linux-wow-launcher" ]]; then
-    error "Application source is incomplete: $source_dir"
-    exit 1
-fi
+for required in src/main.js src/core.js bin/linux-wow-launcher scripts/install-desktop.js \
+    data/io.github.Slackwise.LinuxWoWLauncher.svg data/battlenet.png \
+    data/wow-retail.png data/wow-forever.png data/wow-classic.png; do
+    if [[ ! -f "$source_dir/$required" ]]; then
+        error "Application source is incomplete: $source_dir/$required"
+        exit 1
+    fi
+done
 
 step 3 "Installing application files"
 info "Application: $root/app"
-mkdir -p "$root/app/src/distros" "$root/app/data" "$HOME/.local/bin" \
+mkdir -p "$root/app/src/distros" "$root/app/data" "$root/app/scripts" "$HOME/.local/bin" \
     "${XDG_DATA_HOME:-$HOME/.local/share}/applications" \
     "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
 install -m 644 "$source_dir/src/"*.js "$root/app/src/"
@@ -139,6 +143,8 @@ install -m 644 "$source_dir/src/distros/"*.js "$root/app/src/distros/"
 install -m 755 "$source_dir/bin/linux-wow-launcher" "$HOME/.local/bin/linux-wow-launcher"
 install -m 644 "$source_dir/LICENSE" "$root/app/LICENSE"
 install -m 644 "$source_dir/data/io.github.Slackwise.LinuxWoWLauncher.svg" "$root/app/data/"
+install -m 644 "$source_dir/data/"*.png "$root/app/data/"
+install -m 644 "$source_dir/scripts/install-desktop.js" "$root/app/scripts/"
 if [[ -f "$source_dir/VERSION" ]]; then
     install -m 644 "$source_dir/VERSION" "$root/app/VERSION"
 else
@@ -151,6 +157,6 @@ install -m 644 "$source_dir/data/io.github.Slackwise.LinuxWoWLauncher.svg" \
     "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps/"
 # GJS writes Exec quoting correctly even when HOME contains spaces or percent signs.
 export LWL_DESKTOP_BIN="$HOME/.local/bin/linux-wow-launcher"
-gjs -m "$source_dir/scripts/install-desktop.js"
+gjs -m "$root/app/scripts/install-desktop.js"
 printf '\n%sInstallation complete.%s\n' "$success_color" "$reset_color"
 info "Open 'Linux WoW Launcher' from the application menu to continue."

@@ -88,14 +88,11 @@ It uses the current GTK theme, including dark and high-contrast themes, without
 requiring libadwaita. The resizable window has no maximize button and scrolls
 as more clients or update notices appear.
 
-Application rows use original icons extracted from user-installed Windows
-games and apps, including Battle.net's Proton-generated artwork. A local
-`shortcut-icons/wow-classic-battlenet.png`, when present, overrides the
-Classic executable icon. Icons and their
-index are retained in `shortcut-icons/` under the launcher's user-local data
-directory and reused offline. Selecting a client, installing an app, or choosing
-**Recreate desktop icons** refreshes the cache. Unavailable artwork uses a
-symbolic fallback; no vendor artwork is downloaded or bundled with the app.
+Application rows use the bundled Battle.net and WoW edition icons. Other
+applications and unrecognized WoW editions use icons extracted from their
+installed executables; those icons are cached locally for offline use.
+Selecting a client, installing an app, or choosing **Recreate desktop icons**
+refreshes the extracted icons. Unavailable artwork uses a symbolic fallback.
 
 1. Open **Linux WoW Launcher** from the application menu.
 2. Click **Install** in the **Battle.net** section. The latest stable generic x86_64
@@ -171,13 +168,12 @@ Battle.net stores preferences in
 `prefix/drive_c/users/steamuser/AppData/Roaming/Battle.net/Battle.net.config`,
 while game registration is kept separately in
 `prefix/drive_c/ProgramData/Battle.net/Agent/product.db`.
-Battle.net uses its Proton-generated icon when available, and WoW shortcuts use
-icons extracted from their selected executables, except for the optional local
-Classic artwork override described above. If an icon cannot be read, a
-generic icon is used and recreation reports the problem.
+Battle.net and known WoW editions use the bundled icons. Other supported
+applications and unknown WoW editions use extracted icons. If an icon cannot
+be read, a generic icon is used and recreation reports the problem.
 These are standard `.desktop` entries, not
 files copied to the physical desktop (GNOME desktop-icon support is optional).
-Desktop entries refer directly to a content-versioned icon, and installation
+Desktop entries refer directly to the applicable icon, and installation
 refreshes the user icon theme. If a running window still shows an old icon after
 updating, close and reopen the launcher.
 
@@ -471,7 +467,7 @@ Third-party applications and artwork retain their own licenses and are not
 covered by this repository's license. This disclaimer does not grant permission
 to use or redistribute third-party assets.
 
-Third-party UI and desktop shortcut icons come from user-installed software and are
-stored locally; they are not bundled in this project's releases.
+Battle.net and WoW icons are bundled in releases. Other third-party UI and
+desktop shortcut icons come from user-installed software and are stored locally.
 
 See [LICENSE](LICENSE) for this repository's license.

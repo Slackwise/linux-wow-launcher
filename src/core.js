@@ -78,6 +78,20 @@ function iconSource() {
         .get_child('data').get_child(`${APP_ID}.svg`);
 }
 
+function bundledIcon(kind) {
+    const group = isWowKind(kind) ? wowEditionGroup(kind) : null;
+    const name = kind === 'battlenet' ? 'battlenet.png' :
+        group === 'retail' ? 'wow-retail.png' :
+            group === 'forever' ? 'wow-forever.png' :
+                group === 'classic' ? 'wow-classic.png' : null;
+    if (!name)
+        return null;
+    const filename = iconSource().get_parent().get_child(name).get_path();
+    if (!exists(filename))
+        throw new Error(`Bundled application icon is missing: ${filename}`);
+    return filename;
+}
+
 export function launcherIconName() {
     const [, bytes] = GLib.file_get_contents(iconSource().get_path());
     const digest = GLib.compute_checksum_for_data(GLib.ChecksumType.SHA256, bytes);
@@ -113,32 +127,6 @@ function installVersionedIcon(forceRefresh = false) {
     return name;
 }
 
-function battleNetIcon(prefix) {
-    const shortcuts = path(prefix, 'drive_c', 'proton_shortcuts');
-    const desktop = path(shortcuts, 'Battle.net.desktop');
-    if (!exists(desktop))
-        return 'applications-internet';
-    const entry = new GLib.KeyFile();
-    let name;
-    try {
-        entry.load_from_file(desktop, GLib.KeyFileFlags.NONE);
-        name = entry.get_string('Desktop Entry', 'Icon');
-    } catch (error) {
-        console.error(`Could not read the Battle.net icon: ${error.message}`);
-        return 'applications-internet';
-    }
-    if (!name || name === '.' || name === '..' || /[/\\\r\n]/.test(name)) {
-        console.error('Could not read the Battle.net icon: invalid icon name.');
-        return 'applications-internet';
-    }
-    for (const size of [256, 128, 64, 48, 32, 24, 16]) {
-        const icon = path(shortcuts, 'icons', `${size}x${size}`, 'apps', `${name}.png`);
-        if (Gio.File.new_for_path(icon).query_file_type(Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null) === Gio.FileType.REGULAR)
-            return icon;
-    }
-    return 'applications-internet';
-}
-
 export function installLauncherDesktop(bin) {
     const applications = path(GLib.get_user_data_dir(), 'applications');
     const icons = path(GLib.get_user_data_dir(), 'icons', 'hicolor', 'scalable', 'apps');
@@ -159,12 +147,13 @@ export function installLauncherDesktop(bin) {
             const kind = filename.slice(APP_ID.length + 1, -'.desktop'.length);
             if (!isWowKind(kind) && !['battlenet', 'archon', 'curseforge-native', 'curseforge-appimage', 'curseforge-windows'].includes(kind))
                 continue;
-            if (isWowKind(kind))
+            const bundled = bundledIcon(kind);
+            if (isWowKind(kind) && !bundled)
                 continue;
             const target = path(applications, filename);
             const [, bytes] = GLib.file_get_contents(target);
             const contents = new TextDecoder().decode(bytes);
-            const shortcutIcon = kind === 'battlenet' ? desktopValue(battleNetIcon(path(ROOT, 'prefix'))) : icon;
+            const shortcutIcon = desktopValue(bundled ?? icon);
             const updated = /^Icon=.*$/m.test(contents) ?
                 contents.replace(/^Icon=.*$/m, () => `Icon=${shortcutIcon}`) : `${contents.trimEnd()}\nIcon=${shortcutIcon}\n`;
             if (updated !== contents)
@@ -1433,6 +1422,10 @@ export class Launcher {
         return exists(filename) ? filename : null;
     }
 
+    applicationIcon(kind) {
+        return bundledIcon(kind) ?? this.cachedIcon(kind);
+    }
+
     cacheIcon(kind, pixbuf) {
         if (typeof kind !== 'string' || !/^[a-z0-9][a-z0-9_-]*$/.test(kind))
             throw new Error(`Invalid icon cache kind: ${kind}`);
@@ -1477,40 +1470,27 @@ export class Launcher {
                     Gio.File.new_for_path(filename).delete(null);
                 continue;
             }
-            let shortcutIcon = kind === 'battlenet' ? battleNetIcon(this.prefix) : icon;
-            if (kind === 'battlenet' && shortcutIcon !== 'applications-internet') {
-                try {
-                    this.cacheIcon(kind, GdkPixbuf.Pixbuf.new_from_file(shortcutIcon));
-                } catch (error) {
-                    warnings.push(`${label}: ${error.message}`);
-                    shortcutIcon = 'applications-internet';
-                }
-            }
-            if (isWowKind(kind) || kind === 'archon' || kind === 'curseforge-windows' ||
-                (kind === 'battlenet' && shortcutIcon === 'applications-internet')) {
-                try {
-                    const classicIcon = path(ROOT, 'shortcut-icons', 'wow-classic-battlenet.png');
-                    let pixbuf;
-                    if (kind === 'wow-classic' && exists(classicIcon)) {
-                        pixbuf = GdkPixbuf.Pixbuf.new_from_file(classicIcon);
-                    } else {
-                        const bytes = extractWindowsIcon(executable);
-                        if (!bytes)
-                            throw new Error('No Windows icon resource found');
-                        const loader = GdkPixbuf.PixbufLoader.new_with_type('ico');
-                        loader.write(bytes);
-                        loader.close();
-                        pixbuf = loader.get_pixbuf();
-                        if (!pixbuf)
-                            throw new Error('Windows icon could not be decoded');
-                    }
+            let shortcutIcon = icon;
+            try {
+                const bundled = bundledIcon(kind);
+                if (bundled) {
+                    shortcutIcon = bundled;
+                } else if (isWowKind(kind) || kind === 'archon' || kind === 'curseforge-windows') {
+                    const bytes = extractWindowsIcon(executable);
+                    if (!bytes)
+                        throw new Error('No Windows icon resource found');
+                    const loader = GdkPixbuf.PixbufLoader.new_with_type('ico');
+                    loader.write(bytes);
+                    loader.close();
+                    const pixbuf = loader.get_pixbuf();
+                    if (!pixbuf)
+                        throw new Error('Windows icon could not be decoded');
                     shortcutIcon = this.cacheIcon(kind, pixbuf);
-                } catch (error) {
-                    const message = `${label}: ${error.message}`;
-                    warnings.push(message);
-                    shortcutIcon = kind === 'battlenet' ? 'applications-internet' :
-                        isWowKind(kind) ? 'applications-games' : icon;
                 }
+            } catch (error) {
+                warnings.push(`${label}: ${error.message}`);
+                shortcutIcon = kind === 'battlenet' ? 'applications-internet' :
+                    isWowKind(kind) ? 'applications-games' : icon;
             }
             shortcutIcon = desktopValue(shortcutIcon);
             const content = `[Desktop Entry]\nType=Application\nName=${label}\nExec=/usr/bin/env ${desktopQuote(this.bin)} --launch ${kind}\nIcon=${shortcutIcon}\nTerminal=false\nCategories=Game;\n`;

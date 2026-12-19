@@ -220,7 +220,7 @@ function updateApplicationImages() {
     for (const entry of applicationImages) {
         try {
             const kind = typeof entry.kind === 'function' ? entry.kind() : entry.kind;
-            const filename = launcher.cachedIcon(kind);
+            const filename = launcher.applicationIcon(kind);
             if (filename === entry.source && !entry.error)
                 continue;
             if (filename) {
@@ -235,7 +235,7 @@ function updateApplicationImages() {
         } catch (error) {
             if (entry.error !== error.message) {
                 console.error(error.message);
-                reportBackground(`Could not load a cached application icon: ${error.message}`);
+                reportBackground(`Could not load an application icon: ${error.message}`);
             }
             entry.error = error.message;
             entry.source = null;
@@ -1464,14 +1464,17 @@ app.connect('activate', () => {
                 if (classic.kinds.length !== 2 || !classic.button.get_sensitive() ||
                     test.row.get_visible() || other.kinds.join() !== 'wow-future')
                     throw new Error('Production WoW editions are not grouped correctly.');
-                const originalCachedIcon = launcher.cachedIcon;
+                const retailImage = applicationImages.find(entry => entry.kind === 'wow').image;
+                const classicImage = classic.row.get_child().get_first_child();
+                if (retailImage.get_gicon()?.get_file().get_path() !== launcher.applicationIcon('wow') ||
+                    classicImage.get_gicon()?.get_file().get_path() !== launcher.applicationIcon('wow-classic_era'))
+                    throw new Error('WoW rows must display the bundled edition artwork.');
+                const originalApplicationIcon = launcher.applicationIcon;
                 const iconFile = Gio.File.new_for_uri(import.meta.url).get_parent().get_parent()
                     .get_child('data').get_child(`${APP_ID}.svg`).get_path();
                 try {
-                    launcher.cachedIcon = kind => kind === 'wow' || kind === 'wow-classic_anniversary' ? iconFile : null;
+                    launcher.applicationIcon = kind => kind === 'wow' || kind === 'wow-classic_anniversary' ? iconFile : null;
                     refresh();
-                    const retailImage = applicationImages.find(entry => entry.kind === 'wow').image;
-                    const classicImage = classic.row.get_child().get_first_child();
                     if (retailImage.get_gicon()?.get_file().get_path() !== iconFile ||
                         retailImage.measure(Gtk.Orientation.HORIZONTAL, -1)[1] > 24 ||
                         classicImage.get_icon_name() !== 'applications-games-symbolic')
@@ -1480,7 +1483,7 @@ app.connect('activate', () => {
                     if (classicImage.get_gicon()?.get_file().get_path() !== iconFile)
                         throw new Error('Selecting an edition must update its cached icon immediately.');
                 } finally {
-                    launcher.cachedIcon = originalCachedIcon;
+                    launcher.applicationIcon = originalApplicationIcon;
                     classic.dropdown.set_selected(0);
                     refresh();
                 }

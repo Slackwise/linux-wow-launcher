@@ -111,6 +111,9 @@ try {
         await self.install(appRelease);
         assert(desktopUpdated && self.installedVersion() === 'v2' && GLib.file_test(bin, GLib.FileTest.IS_EXECUTABLE) &&
             GLib.file_test(`${root}/game-data`, GLib.FileTest.EXISTS), 'Update must preserve user data and install the new version');
+        for (const name of ['battlenet', 'wow-retail', 'wow-forever', 'wow-classic'])
+            assert(GLib.file_test(`${app}/data/${name}.png`, GLib.FileTest.EXISTS),
+                `Update must install bundled ${name} artwork`);
         assert(!(await self.check()).updateAvailable, 'Installed release must not be offered again');
         GLib.unlink(`${app}/VERSION`);
         assert((await self.check()).installedVersion === null && (await self.check()).updateAvailable,
