@@ -125,7 +125,7 @@ else
     source_dir="$temporary/linux-wow-launcher"
 fi
 for required in src/main.js src/core.js bin/linux-wow-launcher scripts/install-desktop.js \
-    data/io.github.Slackwise.LinuxWoWLauncher.svg data/battlenet.png \
+    data/io.github.Slackwise.LinuxWoWLauncher.svg data/battlenet.png data/archon.png \
     data/wow-retail.png data/wow-forever.png data/wow-classic.png; do
     if [[ ! -f "$source_dir/$required" ]]; then
         error "Application source is incomplete: $source_dir/$required"

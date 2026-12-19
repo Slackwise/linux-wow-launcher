@@ -57,7 +57,7 @@ export class SelfUpdate {
             const source = path(extracted, 'linux-wow-launcher');
             for (const filename of ['src/main.js', 'src/core.js', 'src/distros/index.js',
                 'bin/linux-wow-launcher', 'data/io.github.Slackwise.LinuxWoWLauncher.svg',
-                'data/battlenet.png', 'data/wow-retail.png', 'data/wow-forever.png', 'data/wow-classic.png',
+                'data/battlenet.png', 'data/archon.png', 'data/wow-retail.png', 'data/wow-forever.png', 'data/wow-classic.png',
                 'LICENSE', 'VERSION']) {
                 if (!exists(path(source, filename)))
                     throw new Error(`Launcher release is incomplete: ${filename}`);

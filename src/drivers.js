@@ -56,4 +56,24 @@ export class DriverUpdates {
         await adapter.updateDrivers(this.launcher, authorize, check.plan);
         this.launcher.report('System update completed. Allow driver-module builds to finish, then restart if required. Secure Boot may require key enrollment through distro tools. The app will not restart your system.');
     }
+
+    async planRepair() {
+        if (this.distro() !== 'ubuntu')
+            throw new Error('Automatic NVIDIA repair is available only on Ubuntu.');
+        if (!this.hardwarePresent())
+            throw new Error('No NVIDIA graphics device detected.');
+        return distroById('ubuntu').planNvidiaRepair(this);
+    }
+
+    async repair(plan) {
+        const current = await this.planRepair();
+        if (current.recommended !== plan.recommended || current.packages.join('\n') !== plan.packages.join('\n') ||
+            current.operations.join('\n') !== plan.operations.join('\n') || current.secureBoot !== plan.secureBoot)
+            throw new Error('The NVIDIA package plan changed. Review it again before installing.');
+        const authorize = authorization(this.launcher);
+        if (!authorize)
+            throw new Error('System authorization is unavailable. Use Ubuntu Additional Drivers.');
+        await distroById('ubuntu').repairNvidia(this.launcher, authorize, current);
+        this.launcher.report('NVIDIA packages reinstalled. Restart the computer; Secure Boot may require key enrollment.');
+    }
 }

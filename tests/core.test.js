@@ -622,6 +622,18 @@ await Promise.resolve().then(async () => {
     assert(cached.applicationIcon('wow') === wowIcon && cached.applicationIcon('forever') === foreverIcon &&
         cached.applicationIcon('wow-classic') === `${dataDir}/wow-classic.png`,
     'Bundled artwork must be available independently of client installation and local cache state');
+    const archonIcon = `${dataDir}/archon.png`;
+    const archonShortcut = `${temporary}/data/applications/${APP_ID}.archon.desktop`;
+    const originalArchonExe = backend.archonExe;
+    backend.archonExe = () => `${temporary}/Archon App.exe`;
+    backend.cacheIcon('archon', GdkPixbuf.Pixbuf.new_from_file(foreverIcon));
+    backend.shortcuts();
+    assert(backend.applicationIcon('archon') === archonIcon && readIcon(archonShortcut) === archonIcon,
+        'Archon rows and shortcuts must use bundled artwork instead of the cached executable icon');
+    file(archonShortcut, '[Desktop Entry]\nType=Application\nIcon=applications-games\n');
+    installLauncherDesktop(backend.bin);
+    assert(readIcon(archonShortcut) === archonIcon, 'Reinstalling must refresh older Archon shortcuts');
+    backend.archonExe = originalArchonExe;
     backend.cacheIcon('wow', GdkPixbuf.Pixbuf.new_from_file(foreverIcon));
     assert(backend.applicationIcon('wow') === wowIcon, 'Old cached artwork must not override bundled artwork');
     file(wow, iconExecutable(0x0000ffff));
@@ -701,6 +713,8 @@ await Promise.resolve().then(async () => {
 
     const cf = new Launcher();
     cf.distro = () => distroById('arch');
+    cf.iconCache = {};
+    cf.curseforge.nativeIcon = () => archonIcon;
     assert(cf.curseforge.modes().map(mode => mode.id).join() === 'appimage,windows',
         'Non-Ubuntu distros must not offer the Ubuntu package');
     let downloadUrl;
@@ -713,9 +727,40 @@ await Promise.resolve().then(async () => {
     const cfLaunch = await cf.prepareKind('curseforge-appimage');
     assert(cfLaunch.argv[0].endsWith('CurseForge.AppImage') &&
         cfLaunch.options.env.APPIMAGE_EXTRACT_AND_RUN === '1', 'AppImage must launch natively without FUSE');
-    assert(exists(`${temporary}/data/applications/${APP_ID}.curseforge-appimage.desktop`), 'AppImage needs a shortcut');
+    const cfShortcut = `${temporary}/data/applications/${APP_ID}.curseforge-appimage.desktop`;
+    const cfIcon = cf.applicationIcon('curseforge-appimage');
+    assert(cfIcon?.startsWith(`${ROOT}/shortcut-icons/curseforge-`) && readIcon(cfShortcut) === cfIcon &&
+        cf.applicationIcon('curseforge-native') === cfIcon && cf.applicationIcon('curseforge-windows') === cfIcon,
+    'The installed package icon must be cached and shared by CurseForge rows and shortcuts');
+    cf.curseforge.nativeIcon = () => null;
+    installLauncherDesktop(cf.bin);
+    assert(readIcon(cfShortcut) === cfIcon && new Launcher().applicationIcon('curseforge-appimage') === cfIcon,
+        'Reinstalling must preserve cached CurseForge shortcut icons when the source is unavailable');
     cf.download = () => { throw new Error('Already installed must not download'); };
     await cf.curseforge.install('appimage');
+    await rejects(() => cf.curseforge.install('appimage', true), 'Already installed must not download');
+    assert(exists(cf.curseforge.executable('appimage')), 'A failed reinstall must preserve the existing AppImage');
+    let reinstallDownloads = 0;
+    cf.download = async (_url, filename) => {
+        reinstallDownloads++;
+        file(filename, new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 0, 0, 0, 0, 0x41, 0x49, 2, 1]));
+    };
+    await cf.curseforge.install('appimage', true);
+    assert(reinstallDownloads === 1 && exists(cf.curseforge.executable('appimage')),
+        'Reinstall must replace the existing AppImage after a successful download');
+    cf.runningCompanion = () => [{pid: 123, startTime: '1'}];
+    await rejects(() => cf.curseforge.uninstall('appimage'), 'Close');
+    cf.runningCompanion = () => [];
+    await cf.curseforge.uninstall('appimage');
+    assert(!cf.curseforge.executable('appimage'), 'AppImage uninstall must remove only the installed file');
+    const externalCurseforge = `${temporary}/external-curseforge`;
+    const escapedRoot = `${temporary}/escaped-curseforge`;
+    file(`${externalCurseforge}/CurseForge.AppImage`, 'keep');
+    GLib.mkdir_with_parents(escapedRoot, 0o700);
+    Gio.File.new_for_path(`${escapedRoot}/curseforge`).make_symbolic_link(externalCurseforge, null);
+    const escaped = new CurseForge(cf, escapedRoot);
+    await rejects(() => escaped.uninstall('appimage'), 'outside');
+    assert(exists(`${externalCurseforge}/CurseForge.AppImage`), 'Uninstall must not follow an external folder link');
     const invalid = new CurseForge(cf, `${temporary}/invalid-cf`);
     cf.download = async (_url, filename) => file(filename, 'not an AppImage');
     await rejects(() => invalid.install('appimage'), 'unexpected format');
@@ -758,6 +803,72 @@ await Promise.resolve().then(async () => {
         'Only the validated package installation should use authorization');
     packageLauncher.run = async () => 'wrong-package';
     await rejects(() => ubuntu.installCurseforge(packageLauncher, ['/usr/bin/pkexec'], '/tmp/fixture.deb'), 'not the expected');
+    packageLauncher.run = async argv => {
+        calls.push(argv);
+        return argv.includes('--simulate') ? 'Remv curseforge [1]\nRemv unrelated [1]\n' : '';
+    };
+    await rejects(() => ubuntu.uninstallCurseforge(packageLauncher, ['/usr/bin/pkexec']), 'additional packages');
+    packageLauncher.run = async argv => {
+        calls.push(argv);
+        return argv.includes('--simulate') ? 'Remv curseforge [1]\n' : '';
+    };
+    await ubuntu.uninstallCurseforge(packageLauncher, ['/usr/bin/pkexec']);
+    assert(calls.at(-1).join(' ') === '/usr/bin/pkexec /usr/bin/apt-get remove -y curseforge',
+        'Native uninstall must remove only the CurseForge package with authorization');
+    const archonReinstall = new Launcher();
+    archonReinstall.prefix = `${temporary}/archon-reinstall-prefix`;
+    archonReinstall.runningCompanion = () => [];
+    archonReinstall.ensureDependency = async () => '/fixture/7zz';
+    archonReinstall.ensureUmu = async () => {};
+    archonReinstall.ensureProton = async () => {};
+    archonReinstall.release = async () => ({tag_name: 'v1', assets: [asset('archon.exe')]});
+    archonReinstall.downloadAsset = async (_asset, filename) => file(filename, 'installer');
+    archonReinstall.configureArchon = () => {};
+    archonReinstall.shortcuts = () => {};
+    const originalArchonRun = archonReinstall.run.bind(archonReinstall);
+    archonReinstall.run = async argv => {
+        if (argv[0] !== '/fixture/7zz')
+            return originalArchonRun(argv);
+        const destination = argv.find(argument => argument.startsWith('-o')).slice(2);
+        if (destination.endsWith('/outer'))
+            file(`${destination}/$PLUGINSDIR/app-64.7z`, 'archive');
+        else
+            file(`${destination}/Archon App.exe`, 'new version');
+        return '';
+    };
+    const oldArchon = `${archonReinstall.prefix}/drive_c/Program Files (x86)/archon/Archon App.exe`;
+    file(oldArchon, 'old version');
+    writeJson(`${ROOT}/archon.json`, {version: 'v1'});
+    await archonReinstall.installArchon(true);
+    assert(new TextDecoder().decode(GLib.file_get_contents(oldArchon)[1]) === 'new version',
+        'Explicit Archon reinstall must replace even an already-current installation');
+    const removal = new Launcher();
+    removal.prefix = `${temporary}/companion-removal-prefix`;
+    removal.settings = {};
+    removal.shortcuts = () => {};
+    removal.runningCompanion = () => [];
+    const archonFolder = `${removal.prefix}/drive_c/Program Files (x86)/archon`;
+    const archonSettings = `${removal.prefix}/drive_c/users/steamuser/AppData/Roaming/Archon App/settings.json`;
+    file(`${archonFolder}/Archon App.exe`, 'application');
+    file(archonSettings, 'keep');
+    removal.uninstallMounts = () => [`${archonFolder}/mounted`];
+    await rejects(() => removal.uninstallArchon(), 'containing a mount');
+    assert(exists(`${archonFolder}/Archon App.exe`), 'Archon uninstall must refuse folders containing mounts');
+    removal.uninstallMounts = () => [];
+    await removal.uninstallArchon();
+    assert(!exists(archonFolder) && exists(archonSettings), 'Archon uninstall must preserve user settings');
+    const windowsFolder = `${removal.prefix}/drive_c/users/steamuser/AppData/Local/Programs/CurseForge`;
+    file(`${windowsFolder}/CurseForge.exe`, 'application');
+    await rejects(() => removal.curseforge.uninstall('windows'), 'uninstaller not found');
+    file(`${windowsFolder}/Uninstall CurseForge.exe`, 'uninstaller');
+    let launchedUninstaller;
+    removal.execute = async executable => {
+        launchedUninstaller = executable;
+        Gio.File.new_for_path(`${windowsFolder}/CurseForge.exe`).delete(null);
+    };
+    await removal.curseforge.uninstall('windows');
+    assert(launchedUninstaller === `${windowsFolder}/Uninstall CurseForge.exe`,
+        'Windows CurseForge removal must invoke the vendor uninstaller');
     throws(() => backend.setClient('wow', '/missing.exe'), 'existing Windows');
     const badLink = `${backend.prefix}/drive_c/Program Files (x86)/World of Warcraft/_forever_`;
     Gio.File.new_for_path(badLink).delete(null);
@@ -851,6 +962,7 @@ Launcher.prototype.ensureGameForLaunch = async function () {
 };
 Launcher.prototype.battleNetExe = () => '/fixture/Battle.net.exe';
 Launcher.prototype.companionCurseforgeMode = () => 'appimage';
+Launcher.prototype.runningCompanion = kind => GLib.getenv('LWL_TEST_RUNNING') === kind ? [{pid: 123}] : [];
 Launcher.prototype.prepareKind = async kind => {
     prepared.push(kind);
     return {argv: ['/bin/true'], options: {}};
@@ -860,9 +972,14 @@ Launcher.prototype.prepareBattleNetGame = async kind => {
     return {argv: ['/bin/true'], options: {}, manual: false};
 };
 await import('${repository.get_child('src').get_child('main.js').get_uri()}');
-const expected = GLib.getenv('LWL_TEST_COMPANIONS') === 'true' ?
-    'battle-' + game + ',archon,curseforge-appimage' : 'battle-' + game;
-if (prepared.join() !== expected)
+const expected = ['battle-' + game];
+if (GLib.getenv('LWL_TEST_COMPANIONS') === 'true') {
+    for (const kind of ['archon', 'curseforge-appimage']) {
+        if (GLib.getenv('LWL_TEST_RUNNING') !== kind)
+            expected.push(kind);
+    }
+}
+if (prepared.join() !== expected.join())
     throw new Error('Desktop shortcut did not honor the companion setting.');
 `);
     for (const game of ['wow', 'forever']) {
@@ -873,6 +990,8 @@ if (prepared.join() !== expected)
                 'Desktop shortcuts must use the Battle.net game launch flow');
         }
     }
+    await backend.run(['gjs', '-m', headlessFixture, '--launch', 'wow'],
+        {env: {LWL_TEST_COMPANIONS: 'true', LWL_TEST_RUNNING: 'archon'}});
     await rejects(() => backend.prepareLaunch('/not-installed.exe'), 'Executable not found');
     await rejects(() => backend.run(['sh', '-c', 'echo diagnostic; exit 7']), 'diagnostic');
 

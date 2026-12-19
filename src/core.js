@@ -86,6 +86,7 @@ function iconSource() {
 function bundledIcon(kind) {
     const group = isWowKind(kind) ? wowEditionGroup(kind) : null;
     const name = kind === 'battlenet' ? 'battlenet.png' :
+        kind === 'archon' ? 'archon.png' :
         group === 'retail' ? 'wow-retail.png' :
             group === 'forever' ? 'wow-forever.png' :
                 group === 'classic' ? 'wow-classic.png' : null;
@@ -153,7 +154,7 @@ export function installLauncherDesktop(bin) {
             if (!isWowKind(kind) && !['battlenet', 'archon', 'curseforge-native', 'curseforge-appimage', 'curseforge-windows'].includes(kind))
                 continue;
             const bundled = bundledIcon(kind);
-            if (isWowKind(kind) && !bundled)
+            if (!bundled)
                 continue;
             const target = path(applications, filename);
             const [, bytes] = GLib.file_get_contents(target);
@@ -1184,7 +1185,9 @@ export class Launcher {
         this.report('WoW settings restored. Previous settings were backed up before replacement.');
     }
 
-    async installArchon() {
+    async installArchon(reinstall = false) {
+        if (this.runningCompanion('archon').length)
+            throw new Error('Close Archon before installing or reinstalling it.');
         const sevenZip = await this.ensureDependency('7zip');
         await this.ensureUmu();
         await this.ensureProton();
@@ -1192,7 +1195,7 @@ export class Launcher {
         const asset = selectAsset(release, 'archon');
         const destination = path(this.prefix, 'drive_c', 'Program Files (x86)', 'archon');
         const versionFile = path(ROOT, 'archon.json');
-        if (readJson(versionFile).version !== release.tag_name || !this.archonExe()) {
+        if (reinstall || readJson(versionFile).version !== release.tag_name || !this.archonExe()) {
             await this.temporary(async temp => {
                 const installer = path(temp, asset.name);
                 await this.downloadAsset(asset, installer);
@@ -1207,6 +1210,8 @@ export class Launcher {
                     await this.run([sevenZip, 'x', inner, `-o${staging}`, '-y']);
                     if (!this.children(staging).some(name => /^archon.*\.exe$/i.test(name)))
                         throw new Error('No Archon Windows executable in extracted application.');
+                    if (this.runningCompanion('archon').length)
+                        throw new Error('Close Archon before replacing it.');
                     if (exists(destination))
                         Gio.File.new_for_path(destination).move(Gio.File.new_for_path(backup), Gio.FileCopyFlags.NONE, null, null);
                     try {
@@ -1228,6 +1233,25 @@ export class Launcher {
         this.configureArchon();
         this.shortcuts();
         this.report('Windows Archon installed. WoW folders are exposed at its default C: locations. Existing Archon path overrides must be changed in Archon Settings.');
+    }
+
+    async uninstallArchon() {
+        if (this.runningCompanion('archon').length)
+            throw new Error('Close Archon before uninstalling it.');
+        const folder = path(this.prefix, 'drive_c', 'Program Files (x86)', 'archon');
+        if (!directory(folder) || GLib.file_test(folder, GLib.FileTest.IS_SYMLINK))
+            throw new Error('The managed Archon folder is missing or is a symbolic link.');
+        const resolved = await this.realPath(folder);
+        const prefix = await this.realPath(this.prefix);
+        if (resolved !== path(prefix, 'drive_c', 'Program Files (x86)', 'archon') ||
+            this.uninstallMounts().some(mount => mount === resolved || mount.startsWith(`${resolved}/`)))
+            throw new Error('Refusing to remove an Archon folder outside the managed prefix or containing a mount.');
+        await this.run(['rm', '-rf', '--one-file-system', '--', folder]);
+        const version = Gio.File.new_for_path(path(ROOT, 'archon.json'));
+        if (version.query_exists(null))
+            version.delete(null);
+        this.shortcuts();
+        this.report('Archon uninstalled. Its user settings were kept.');
     }
 
     configureArchon() {
@@ -1373,6 +1397,17 @@ export class Launcher {
         this.shortcuts();
     }
 
+    clearCurseforgeWindows(executable) {
+        const settings = readJson(CONFIG);
+        if (settings.curseforgeWindows === executable) {
+            delete settings.curseforgeWindows;
+            writeJson(CONFIG, settings);
+        }
+        this.settings = {...this.settings, ...settings};
+        if (!('curseforgeWindows' in settings))
+            delete this.settings.curseforgeWindows;
+    }
+
     setClients(clients) {
         for (const [kind, executable] of Object.entries(clients)) {
             if (!isWowKind(kind) || !GLib.path_is_absolute(executable) ||
@@ -1507,7 +1542,9 @@ export class Launcher {
     }
 
     applicationIcon(kind) {
-        return bundledIcon(kind) ?? this.cachedIcon(kind);
+        return bundledIcon(kind) ??
+            (typeof kind === 'string' && kind.startsWith('curseforge-') ? this.cachedIcon('curseforge') : null) ??
+            this.cachedIcon(kind);
     }
 
     cacheIcon(kind, pixbuf) {
@@ -1531,8 +1568,19 @@ export class Launcher {
         const icon = path(GLib.get_user_data_dir(), 'icons', 'hicolor', 'scalable', 'apps', `${iconName}.svg`);
         const warnings = [];
         const labels = {battlenet: 'Battle.net', wow: 'World of Warcraft', forever: 'World of Warcraft Forever', archon: 'Archon'};
-        for (const mode of this.curseforge.modes())
+        const curseforgeModes = this.curseforge.modes();
+        for (const mode of curseforgeModes)
             labels[`curseforge-${mode.id}`] = `CurseForge (${mode.label})`;
+        if (curseforgeModes.some(mode => this.curseforge.executable(mode.id))) {
+            const source = this.curseforge.nativeIcon();
+            if (source) {
+                try {
+                    this.cacheIcon('curseforge', GdkPixbuf.Pixbuf.new_from_file(source));
+                } catch (error) {
+                    warnings.push(`CurseForge: ${error.message}`);
+                }
+            }
+        }
         const showTestClients = readJson(CONFIG).showTestClients === true;
         for (const variant of this.wowVariants()) {
             if (showTestClients || !isWowTestClient(variant.kind, variant.executable))
@@ -1559,7 +1607,9 @@ export class Launcher {
                 const bundled = bundledIcon(kind);
                 if (bundled) {
                     shortcutIcon = bundled;
-                } else if (isWowKind(kind) || kind === 'archon' || kind === 'curseforge-windows') {
+                } else if (kind.startsWith('curseforge-') && this.cachedIcon('curseforge')) {
+                    shortcutIcon = this.cachedIcon('curseforge');
+                } else if (isWowKind(kind) || kind === 'curseforge-windows') {
                     const bytes = extractWindowsIcon(executable);
                     if (!bytes)
                         throw new Error('No Windows icon resource found');

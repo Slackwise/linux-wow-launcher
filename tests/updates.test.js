@@ -199,6 +199,64 @@ try {
         assert(driver.plan.packages[0] === 'nvidia-driver-620-open' && !driver.plan.onlyUpgrade,
             'A missing driver can offer the distro-recommended package');
 
+        const repairCalls = [];
+        let recommendation = 'driver : nvidia-driver-620-open - distro non-free recommended\n';
+        let extraOperation = 'Remv nvidia-driver-595-open [595.1]\n';
+        let omitPackage = false;
+        const repair = new DriverUpdates({
+            report: () => {},
+            findProgram: name => ['apt-get', 'ubuntu-drivers', 'dpkg-query', 'dpkg', 'pkexec'].includes(name) ?
+                `/usr/bin/${name}` : null,
+            run: async argv => {
+                repairCalls.push(argv);
+                if (argv[0] === 'ubuntu-drivers')
+                    return recommendation;
+                if (argv[0] === 'dpkg-query')
+                    return 'nvidia-driver-595-open\tinstalled\t595.1\n' +
+                        'libnvidia-gl-620:amd64\tinstalled\t620.1\n' +
+                        'libnvidia-gl-620:i386\tinstalled\t620.1\n' +
+                        'linux-modules-nvidia-620-open-7.0.0-48-generic\tinstalled\t1\n' +
+                        'unrelated-package\tinstalled\t1\n';
+                if (argv[0] === 'dpkg')
+                    return 'amd64\n';
+                if (argv.includes('--simulate')) {
+                    const packages = argv.slice(4);
+                    const operations = (omitPackage ? packages.slice(1) : packages).map(name =>
+                        `Inst ${name.replace(':amd64', '')} (620.1 Ubuntu)\n`).join('') + extraOperation;
+                    const installs = (operations.match(/^Inst /gm) ?? []).length;
+                    const removals = (operations.match(/^Remv /gm) ?? []).length;
+                    return `0 upgraded, 0 newly installed, ${installs} reinstalled, ${removals} to remove and 0 not upgraded.\n` + operations;
+                }
+                return '';
+            },
+        });
+        repair.distro = () => 'ubuntu';
+        repair.hardwarePresent = () => true;
+        const repairPlan = await repair.planRepair();
+        assert(repairPlan.recommended === 'nvidia-driver-620-open' &&
+            repairPlan.packages.includes('libnvidia-gl-620:i386') &&
+            repairPlan.packages.includes('linux-modules-nvidia-620-open-7.0.0-48-generic') &&
+            !repairPlan.packages.includes('nvidia-driver-595-open') &&
+            repairPlan.operations.some(line => line.startsWith('Remv nvidia-driver-595-open')),
+        'Repair must select the recommended branch, include installed matching libraries/modules and disclose removals');
+        assert(!repairCalls.some(argv => argv[0] === '/usr/bin/pkexec'), 'Repair planning must not require authorization');
+        extraOperation += 'Inst libvulkan1 (2 Ubuntu)\n';
+        await rejects(() => repair.repair(repairPlan), 'plan changed');
+        assert(!repairCalls.some(argv => argv[0] === '/usr/bin/pkexec'), 'A changed plan must not request authorization');
+        extraOperation = 'Remv nvidia-driver-595-open [595.1]\n';
+        await repair.repair(repairPlan);
+        assert(repairCalls.some(argv => argv[0] === '/usr/bin/pkexec' && argv.includes('--reinstall') &&
+            argv.includes('nvidia-driver-620-open')), 'Confirmed repair must reinstall the reviewed NVIDIA packages');
+        extraOperation = 'Remv ubuntu-desktop [1]\n';
+        await rejects(() => repair.planRepair(), 'unrelated packages');
+        extraOperation = '';
+        omitPackage = true;
+        await rejects(() => repair.planRepair(), 'would not reinstall');
+        omitPackage = false;
+        recommendation += 'driver : nvidia-driver-595-open - distro non-free recommended\n';
+        await rejects(() => repair.planRepair(), 'unambiguous');
+        await rejects(() => noGpu.planRepair(), 'No NVIDIA');
+
         const archCalls = [];
         let fresh = true;
         let empty = false;

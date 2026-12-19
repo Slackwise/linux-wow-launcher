@@ -42,6 +42,8 @@ let runningGames = new Map();
 let gameDetectionError = '';
 let runningBattleNet = [];
 let battleNetDetectionError = '';
+const runningCompanions = new Map();
+const companionDetectionErrors = new Map();
 const pendingBackgroundMessages = [];
 let drivers;
 let checkingUpdates = false;
@@ -74,8 +76,11 @@ let tray;
 let trayHeld = false;
 let curseforgeDropdown;
 let curseforgeLaunchButton;
+let archonButton;
 let curseforgeModes = [];
 let battleNetButton;
+let resetBattleNetButton;
+let repairNvidiaButton;
 let quitConfirmation = false;
 let quitting = false;
 
@@ -128,6 +133,26 @@ function confirm(title, detail, acceptLabel = 'Continue', parent = window) {
     dialog.add_button('Cancel', Gtk.ResponseType.CANCEL);
     dialog.add_button(acceptLabel, Gtk.ResponseType.ACCEPT);
     dialog.set_default_response(Gtk.ResponseType.CANCEL);
+    return new Promise(resolve => {
+        dialog.connect('response', (_dialog, response) => {
+            dialog.destroy();
+            resolve(response === Gtk.ResponseType.ACCEPT);
+        });
+        dialog.present();
+    });
+}
+
+function confirmPlan(title, detail, acceptLabel) {
+    if (window && !window.get_visible())
+        window.present();
+    const dialog = new Gtk.Dialog({title, transient_for: window, modal: true, default_width: 700, default_height: 520});
+    dialog.add_button('Cancel', Gtk.ResponseType.CANCEL);
+    dialog.add_button(acceptLabel, Gtk.ResponseType.ACCEPT);
+    dialog.set_default_response(Gtk.ResponseType.CANCEL);
+    const text = new Gtk.TextView({editable: false, cursor_visible: false, wrap_mode: Gtk.WrapMode.WORD_CHAR});
+    text.get_buffer().set_text(detail, -1);
+    const scroll = new Gtk.ScrolledWindow({vexpand: true, hexpand: true, child: text});
+    dialog.get_content_area().append(scroll);
     return new Promise(resolve => {
         dialog.connect('response', (_dialog, response) => {
             dialog.destroy();
@@ -314,13 +339,26 @@ function refresh() {
         else
             battleNetButton.remove_css_class('destructive-action');
     }
+    const maintenanceAllowed = !preview && !processing && !running.size && !runningGames.size && !runningBattleNet.length;
+    resetBattleNetButton?.set_sensitive(maintenanceAllowed && battleNetInstalled);
+    repairNvidiaButton?.set_sensitive(maintenanceAllowed);
     for (const group of variantGroups) {
         updateGameButton(group.button, group.kinds[group.dropdown.get_selected()]);
         group.button.set_sensitive(!preview && !processing && !gameDetectionError && group.kinds.length > 0);
     }
-    if (curseforgeLaunchButton) {
-        const mode = curseforgeModes[curseforgeDropdown.get_selected()]?.id;
-        curseforgeLaunchButton.set_sensitive(!preview && !processing && Boolean(mode && launcher.curseforge.executable(mode)));
+    const selectedCurseforge = curseforgeModes[curseforgeDropdown?.get_selected()]?.id;
+    for (const [widget, kind] of [[archonButton, 'archon'],
+        [curseforgeLaunchButton, selectedCurseforge ? `curseforge-${selectedCurseforge}` : null]]) {
+        if (!widget)
+            continue;
+        const active = Boolean(runningCompanions.get(kind)?.length);
+        const installed = Boolean(kind && launcher.executable(kind));
+        setButtonLabel(widget, active ? 'Force Stop' : installed ? 'Launch' : 'Install');
+        widget.set_sensitive(!preview && !processing && Boolean(kind) && !companionDetectionErrors.has(kind));
+        if (active)
+            widget.add_css_class('destructive-action');
+        else
+            widget.remove_css_class('destructive-action');
     }
     for (const [action, kind] of maintenanceActions)
         action.set_enabled(!preview && !processing && !running.size && !runningGames.size &&
@@ -329,6 +367,16 @@ function refresh() {
         action.set_enabled(!preview && !processing);
     app.lookup_action('launch-battlenet')?.set_enabled(
         !preview && !processing && !battleNetDetectionError && !runningBattleNet.length && battleNetInstalled);
+    for (const [name, kind] of [['archon', 'archon'],
+        ['curseforge', selectedCurseforge ? `curseforge-${selectedCurseforge}` : null]]) {
+        const installed = Boolean(kind && launcher.executable(kind));
+        const available = !preview && !processing && Boolean(kind) && !companionDetectionErrors.has(kind);
+        const stopped = available && !runningCompanions.get(kind)?.length;
+        app.lookup_action(`install-${name}`)?.set_enabled(stopped);
+        app.lookup_action(`launch-${name}`)?.set_enabled(stopped && installed);
+        app.lookup_action(`reinstall-${name}`)?.set_enabled(stopped && installed);
+        app.lookup_action(`uninstall-${name}`)?.set_enabled(stopped && installed);
+    }
     checkUpdatesAction?.set_enabled(!busy && !checkingUpdates);
     launcherUpdateButton?.set_sensitive(!preview && !busy && !checkingUpdates && Boolean(launcherCheck?.updateAvailable));
     protonUpdateButton?.set_sensitive(!preview && !busy && !running.size && !runningGames.size &&
@@ -398,6 +446,19 @@ function checkRunningGames() {
             reportBackground(`Could not detect Battle.net processes: ${error.message}`);
         }
         battleNetDetectionError = error.message;
+    }
+    const mode = curseforgeModes[curseforgeDropdown?.get_selected()]?.id;
+    for (const kind of ['archon', ...(mode ? [`curseforge-${mode}`] : [])]) {
+        try {
+            runningCompanions.set(kind, launcher.runningCompanion(kind));
+            companionDetectionErrors.delete(kind);
+        } catch (error) {
+            if (companionDetectionErrors.get(kind) !== error.message) {
+                console.error(error.message);
+                reportBackground(`Could not detect ${kind} processes: ${error.message}`);
+            }
+            companionDetectionErrors.set(kind, error.message);
+        }
     }
     refresh();
 }
@@ -629,6 +690,31 @@ async function updateDriver() {
     }
 }
 
+async function resetBattleNetAction() {
+    if (await confirmMaintenance('Reset Battle.net?',
+        'Permanently wipe Battle.net login state, settings, caches, Agent state and Battle.net-specific registry keys in the managed prefix. Keep launcher binaries, WoW files and WoW settings.', 'Reset'))
+        await launcher.resetBattleNet();
+}
+
+async function repairNvidia() {
+    checkRunningGames();
+    if (running.size || runningGames.size || runningBattleNet.length)
+        throw new Error('Close launched Windows applications before repairing NVIDIA drivers.');
+    report('Checking Ubuntu NVIDIA hardware and package repair plan...');
+    const plan = await drivers.planRepair();
+    const detail = `Ubuntu recommends ${plan.recommended}. APT proposes:\n\n${plan.operations.join('\n')}` +
+        `\n\n${plan.secureBoot}\n\nPackage removals or driver branch changes shown above may affect your desktop. ` +
+        'APT package scripts will run with administrator authorization. Save your work and restart afterward; Secure Boot may require key enrollment. No automatic reboot or autoremove will run.';
+    if (await confirmPlan('Repair NVIDIA drivers?', detail, 'Repair')) {
+        checkRunningGames();
+        if (running.size || runningGames.size || runningBattleNet.length)
+            throw new Error('Close launched Windows applications before repairing NVIDIA drivers.');
+        await drivers.repair(plan);
+    } else {
+        report('NVIDIA driver repair cancelled. No packages were changed.');
+    }
+}
+
 async function perform(operation, label = 'Working') {
     if (preview) {
         report('Notification preview mode: installation and maintenance are disabled.');
@@ -721,6 +807,8 @@ async function launchGame(kind, direct = false) {
         for (const name of ['Archon', 'CurseForge']) {
             try {
                 const companion = name === 'Archon' ? 'archon' : `curseforge-${launcher.companionCurseforgeMode()}`;
+                if (launcher.runningCompanion(companion).length)
+                    continue;
                 const completion = spawnManaged(name, await launcher.prepareKind(companion));
                 completion?.catch(error => notifyHeadless(`${name} could not start: ${error.message}`));
             } catch (error) {
@@ -747,7 +835,7 @@ async function launch(kind, direct = false) {
     if (isWowKind(kind))
         return launchGame(kind, direct);
     spawnManaged(kind, await launcher.prepareKind(kind));
-    report(`Started ${kind}.${['curseforge-native', 'curseforge-appimage'].includes(kind) ? '' : ' First launch may download the Steam runtime.'}`);
+    report(`Launch requested for ${kind}.${['curseforge-native', 'curseforge-appimage'].includes(kind) ? '' : ' First launch may download the Steam runtime.'}`);
 }
 
 function gameIsRunning(kind) {
@@ -808,6 +896,18 @@ async function stopCompanionAction(kind, label) {
         await launcher.stopCompanion(kind, processes);
     else
         report('Force stop cancelled. No processes were stopped.');
+    checkRunningGames();
+}
+
+async function companionAction(kind, label) {
+    if (launcher.runningCompanion(kind).length)
+        await stopCompanionAction(kind, label);
+    else if (launcher.executable(kind))
+        await launch(kind);
+    else if (kind === 'archon')
+        await launcher.installArchon();
+    else
+        await installCurseForge();
 }
 
 async function openBattleNet() {
@@ -861,7 +961,7 @@ function ensureGameForLaunch(kind, openBattleNet = async () => {
     });
 }
 
-async function installCurseForge() {
+async function installCurseForge(reinstall = false) {
     const mode = curseforgeModes[curseforgeDropdown.get_selected()];
     if (!mode)
         throw new Error('Select a CurseForge version.');
@@ -870,9 +970,11 @@ async function installCurseForge() {
         mode.id === 'appimage' ?
             'The official Linux AppImage will be stored in your user-local launcher directory. CurseForge officially supports Ubuntu; other distributions may not work.' :
             'The official Windows installer will run through Proton in the launcher-owned prefix. Windows compatibility is not guaranteed.';
-    if (await confirmMaintenance('Install CurseForge?',
-        `${detail}\n\nThe vendor download is delivered over HTTPS; no independent checksum is supplied. In CurseForge, add each WoW game folder manually if it is not detected.`, 'Install'))
-        await launcher.curseforge.install(mode.id);
+    if (launcher.runningCompanion(`curseforge-${mode.id}`).length)
+        throw new Error('Close the selected CurseForge version first.');
+    if (await confirm(reinstall ? 'Reinstall CurseForge?' : 'Install CurseForge?',
+        `${detail}\n\nThe vendor download is delivered over HTTPS; no independent checksum is supplied. In CurseForge, add each WoW game folder manually if it is not detected.`, reinstall ? 'Reinstall' : 'Install'))
+        await launcher.curseforge.install(mode.id, reinstall);
 }
 
 function chooseFolder(parent) {
@@ -1167,11 +1269,7 @@ function menus() {
     const battleNet = new Gio.Menu();
     add(battleNet, 'install-battlenet', 'Install Battle.net', () => launcher.installBattleNet(), null, false);
     add(battleNet, 'launch-battlenet', 'Launch Battle.net', () => launch('battlenet'), null, false);
-    add(battleNet, 'reset-battlenet', 'Reset Battle.net configs and state...', async () => {
-        if (await confirmMaintenance('Reset Battle.net?',
-            'Permanently wipe Battle.net login state, settings, caches, Agent state and Battle.net-specific registry keys in the managed prefix. Keep launcher binaries, WoW files and WoW settings.', 'Reset'))
-            await launcher.resetBattleNet();
-    }, 'battlenet');
+    add(battleNet, 'reset-battlenet', 'Reset Battle.net configs and state...', resetBattleNetAction, 'battlenet');
     add(battleNet, 'reinstall-battlenet', 'Reset and reinstall Battle.net...', async () => {
         if (await confirmMaintenance('Reset and reinstall Battle.net?',
             'Download the latest installer, wipe Battle.net configs/state and remove its launcher binaries. WoW game files and settings are preserved. Complete the new Windows installer.', 'Reinstall'))
@@ -1207,7 +1305,43 @@ function menus() {
         }, null, false);
     }
     const curseforge = new Gio.Menu();
+    add(curseforge, 'install-curseforge', 'Install CurseForge...', () => installCurseForge(), null, false);
+    add(curseforge, 'launch-curseforge', 'Launch CurseForge', () => {
+        const mode = curseforgeModes[curseforgeDropdown.get_selected()]?.id;
+        if (!mode)
+            throw new Error('Select a CurseForge version.');
+        return launch(`curseforge-${mode}`);
+    }, null, false);
+    add(curseforge, 'reinstall-curseforge', 'Reinstall CurseForge...', () => installCurseForge(true), null, false);
+    add(curseforge, 'uninstall-curseforge', 'Uninstall CurseForge...', async () => {
+        const mode = curseforgeModes[curseforgeDropdown.get_selected()];
+        if (!mode)
+            throw new Error('Select a CurseForge version.');
+        if (launcher.runningCompanion(`curseforge-${mode.id}`).length)
+            throw new Error('Close the selected CurseForge version first.');
+        const detail = mode.id === 'native' ?
+            'The system package will be removed using APT and administrator authorization.' :
+            mode.id === 'appimage' ? 'The managed AppImage file will be deleted.' :
+                'The CurseForge Windows uninstaller will run in the managed Proton prefix.';
+        if (await confirm('Uninstall CurseForge?', `${detail}\n\nGame files and addons are not intentionally removed.`, 'Uninstall'))
+            await launcher.curseforge.uninstall(mode.id);
+    }, null, false);
     add(curseforge, 'locate-curseforge', 'Locate Windows CurseForge...', chooseCurseForge, null, false);
+    const archon = new Gio.Menu();
+    add(archon, 'install-archon', 'Install Archon', () => launcher.installArchon(), null, false);
+    add(archon, 'launch-archon', 'Launch Archon', () => launch('archon'), null, false);
+    add(archon, 'reinstall-archon', 'Reinstall Archon...', async () => {
+        if (launcher.runningCompanion('archon').length)
+            throw new Error('Close Archon first.');
+        if (await confirm('Reinstall Archon?', 'Download and replace the managed Archon application. Its user settings and WoW files will be kept.', 'Reinstall'))
+            await launcher.installArchon(true);
+    }, null, false);
+    add(archon, 'uninstall-archon', 'Uninstall Archon...', async () => {
+        if (launcher.runningCompanion('archon').length)
+            throw new Error('Close Archon first.');
+        if (await confirm('Uninstall Archon?', 'Delete the managed Archon application. Its user settings and WoW files will be kept.', 'Uninstall'))
+            await launcher.uninstallArchon();
+    }, null, false);
     const application = new Gio.Menu();
     add(application, 'recreate-shortcuts', 'Recreate desktop icons', () => launcher.recreateShortcuts());
     const updates = new Gio.Menu();
@@ -1246,7 +1380,7 @@ function menus() {
     const removal = new Gio.Menu();
     add(removal, 'uninstall', 'Uninstall Linux WoW Launcher...', uninstall);
     application.append_section(null, removal);
-    return {battleNet, games, variants, curseforge, application};
+    return {battleNet, games, variants, curseforge, archon, application};
 }
 
 function menuButton(model, tooltip, icon = 'view-more-symbolic') {
@@ -1335,6 +1469,8 @@ function setButtonLabel(widget, label) {
     const {image, text} = buttonContents.get(widget);
     const icon = label === 'Launch' ? 'media-playback-start-symbolic' :
         label === 'Force Stop' ? 'media-playback-stop-symbolic' :
+        label === 'Reset' ? 'edit-clear-symbolic' :
+        label === 'Repair' ? 'preferences-system-symbolic' :
         label === 'Update' ? 'software-update-available-symbolic' :
         label.startsWith('Install') ? 'folder-download-symbolic' : 'folder-open-symbolic';
     text.set_label(label);
@@ -1562,19 +1698,25 @@ app.connect('activate', () => {
             curseforgeDropdown.set_selected(previous >= 0 ? previous : 0);
             restoringCurseforgeMode = false;
         }
-        refresh();
+        checkRunningGames();
     });
     curseforgeLabels.append(curseforgeDropdown);
-    curseforgeActions.append(button('Install', installCurseForge));
-    curseforgeLaunchButton = button('Launch', () => launch(`curseforge-${curseforgeModes[curseforgeDropdown.get_selected()].id}`));
+    curseforgeLaunchButton = button('Install', () => {
+        const mode = curseforgeModes[curseforgeDropdown.get_selected()];
+        if (!mode)
+            throw new Error('Select a CurseForge version.');
+        return companionAction(`curseforge-${mode.id}`, 'CurseForge');
+    });
     curseforgeActions.append(curseforgeLaunchButton);
     const curseforgeMenu = menuButton(menuModels.curseforge, 'CurseForge actions');
     curseforgeActions.append(curseforgeMenu);
     externalBox.append(curseforgeRow);
     const {row: archonRow, actions: archonActions} = actionRow('Archon', 'Windows companion app, running through Proton.',
         'application-x-executable-symbolic', 'archon');
-    archonActions.append(button('Install / update', () => launcher.installArchon()));
-    archonActions.append(button('Launch', () => launch('archon'), 'archon'));
+    archonButton = button('Install', () => companionAction('archon', 'Archon'));
+    archonActions.append(archonButton);
+    const archonMenu = menuButton(menuModels.archon, 'Archon actions');
+    archonActions.append(archonMenu);
     externalBox.append(archonRow);
     const companions = actionRow('Start companions with games',
         'Start Archon and the selected CurseForge version before launching a game.', 'applications-utilities-symbolic');
@@ -1597,6 +1739,18 @@ app.connect('activate', () => {
     companions.actions.append(companionsSwitch);
     externalBox.append(companions.row);
     box.append(externalApps);
+    const troubleshooting = preferencesGroup('Troubleshooting', 'Repair common launcher and driver problems.');
+    const resetRow = actionRow('Reset Battle.net', 'Clear Battle.net state and settings without removing games.', 'edit-clear-symbolic');
+    resetBattleNetButton = button('Reset', resetBattleNetAction);
+    resetRow.actions.append(resetBattleNetButton);
+    troubleshooting.list.append(resetRow.row);
+    if (launcher.distro()?.id === 'ubuntu') {
+        const nvidiaRow = actionRow('Repair NVIDIA drivers', 'Review and reinstall Ubuntu’s recommended NVIDIA driver packages.', 'video-display-symbolic');
+        repairNvidiaButton = button('Repair', repairNvidia);
+        nvidiaRow.actions.append(repairNvidiaButton);
+        troubleshooting.list.append(nvidiaRow.row);
+    }
+    box.append(troubleshooting.group);
     const applicationSettings = preferencesGroup('Application', 'Optional background behavior.');
     const trayRow = actionRow('Keep running in the tray',
         'Closing the window keeps the launcher running when a tray host is available.', 'preferences-system-symbolic');
@@ -1708,7 +1862,11 @@ app.connect('activate', () => {
             if (externalSection.heading.get_first_child().get_first_child().get_label() !== 'External Apps' ||
                 externalBox.get_first_child() !== curseforgeRow || curseforgeRow.get_next_sibling() !== archonRow)
                 throw new Error('External Apps must group CurseForge above Archon.');
-            for (const section of [battleNetSection, gameSection, externalSection]) {
+            if (troubleshooting.heading.get_first_child().get_first_child().get_label() !== 'Troubleshooting' ||
+                !resetBattleNetButton.is_ancestor(troubleshooting.list) ||
+                (launcher.distro()?.id === 'ubuntu' && !repairNvidiaButton?.is_ancestor(troubleshooting.list)))
+                throw new Error('Troubleshooting must include Battle.net reset and Ubuntu NVIDIA repair.');
+            for (const section of [battleNetSection, gameSection, externalSection, troubleshooting]) {
                 if (section.list.get_selection_mode() !== Gtk.SelectionMode.NONE ||
                     !section.list.get_show_separators() || section.list.get_row_at_index(0).get_activatable())
                     throw new Error('Preferences lists must separate rows and leave keyboard focus to their controls.');
@@ -1717,6 +1875,8 @@ app.connect('activate', () => {
                 'direct-retail-edition', 'direct-forever-edition', 'direct-classic-edition', 'direct-other-edition', 'direct-test-edition',
                 'select-wow', 'select-forever',
                 'backup-wow', 'restore-wow', 'delete-wow', 'backup-forever', 'restore-forever', 'delete-forever',
+                'install-archon', 'launch-archon', 'reinstall-archon', 'uninstall-archon',
+                'install-curseforge', 'launch-curseforge', 'reinstall-curseforge', 'uninstall-curseforge',
                 'locate-curseforge', 'recreate-shortcuts', 'uninstall', 'check-updates']) {
                 if (!app.lookup_action(name))
                     throw new Error(`Utility action is missing: ${name}`);
@@ -1737,7 +1897,8 @@ app.connect('activate', () => {
                 [battleNetMenu, ['install-battlenet', 'launch-battlenet', 'reset-battlenet', 'reinstall-battlenet'], battleNetRow],
                 [gameMenus.wow, ['direct-wow', 'select-wow', 'backup-wow', 'restore-wow', 'delete-wow'], gameRows.wow],
                 [gameMenus.forever, ['direct-forever', 'select-forever', 'backup-forever', 'restore-forever', 'delete-forever'], gameRows.forever],
-                [curseforgeMenu, ['locate-curseforge'], curseforgeRow],
+                [curseforgeMenu, ['install-curseforge', 'launch-curseforge', 'reinstall-curseforge', 'uninstall-curseforge', 'locate-curseforge'], curseforgeRow],
+                [archonMenu, ['install-archon', 'launch-archon', 'reinstall-archon', 'uninstall-archon'], archonRow],
                 [applicationMenu, ['recreate-shortcuts', 'check-updates', 'show-update-details', 'uninstall'], header],
             ]) {
                 if (!widget.is_ancestor(parent) ||
@@ -1813,6 +1974,39 @@ app.connect('activate', () => {
                     throw new Error('Installed Battle.net must show an enabled Launch button and both menu actions.');
                 launcher.battleNetExe = originalBattleNetExe;
                 refresh();
+                const originalCompanionExecutable = launcher.executable;
+                const selectedCompanion = `curseforge-${curseforgeModes[curseforgeDropdown.get_selected()].id}`;
+                const companionInstalled = new Set();
+                try {
+                    launcher.executable = kind => ['archon', selectedCompanion].includes(kind) ?
+                        (companionInstalled.has(kind) ? `/fixture/${kind}` : null) :
+                        originalCompanionExecutable.call(launcher, kind);
+                    for (const [widget, menu, kind] of [[archonButton, archonMenu, 'archon'],
+                        [curseforgeLaunchButton, curseforgeMenu, selectedCompanion]]) {
+                        const name = kind === 'archon' ? 'archon' : 'curseforge';
+                        runningCompanions.set(kind, []);
+                        refresh();
+                        if (widget.get_next_sibling() !== menu || buttonLabel(widget) !== 'Install' ||
+                            app.lookup_action(`launch-${name}`).get_enabled() ||
+                            app.lookup_action(`uninstall-${name}`).get_enabled())
+                            throw new Error(`${name} must show Install when missing.`);
+                        companionInstalled.add(kind);
+                        refresh();
+                        if (buttonLabel(widget) !== 'Launch' || !app.lookup_action(`reinstall-${name}`).get_enabled())
+                            throw new Error(`${name} must show Launch when installed.`);
+                        runningCompanions.set(kind, [{pid: 303, startTime: '100'}]);
+                        refresh();
+                        if (buttonLabel(widget) !== 'Force Stop' || !widget.has_css_class('destructive-action') ||
+                            app.lookup_action(`uninstall-${name}`).get_enabled())
+                            throw new Error(`${name} must offer Force Stop when running and disable uninstall.`);
+                        runningCompanions.set(kind, []);
+                    }
+                } finally {
+                    launcher.executable = originalCompanionExecutable;
+                    runningCompanions.delete('archon');
+                    runningCompanions.delete(selectedCompanion);
+                    refresh();
+                }
                 const originalExecutable = launcher.executable;
                 launcher.executable = kind => kind === 'wow' ? '/fixture/Wow.exe' : originalExecutable.call(launcher, kind);
                 refresh();
@@ -1848,9 +2042,11 @@ app.connect('activate', () => {
                     throw new Error('Production WoW editions are not grouped correctly.');
                 const retailImage = applicationImages.find(entry => entry.kind === 'wow').image;
                 const classicImage = classic.row.get_child().get_first_child();
+                const archonImage = applicationImages.find(entry => entry.kind === 'archon').image;
                 if (retailImage.get_gicon()?.get_file().get_path() !== launcher.applicationIcon('wow') ||
-                    classicImage.get_gicon()?.get_file().get_path() !== launcher.applicationIcon('wow-classic_era'))
-                    throw new Error('WoW rows must display the bundled edition artwork.');
+                    classicImage.get_gicon()?.get_file().get_path() !== launcher.applicationIcon('wow-classic_era') ||
+                    archonImage.get_gicon()?.get_file().get_path() !== launcher.applicationIcon('archon'))
+                    throw new Error('WoW and Archon rows must display the bundled artwork.');
                 const originalApplicationIcon = launcher.applicationIcon;
                 const iconFile = Gio.File.new_for_uri(import.meta.url).get_parent().get_parent()
                     .get_child('data').get_child(`${APP_ID}.svg`).get_path();
@@ -2072,6 +2268,49 @@ app.connect('activate', () => {
                             return Array.from({length: windows.get_n_items()}, (_, index) => windows.get_item(index))
                                 .find(item => item instanceof Gtk.MessageDialog && item.text === text);
                         };
+                        const originalCompanionExecutable = launcher.executable;
+                        const originalCompanionScan = launcher.runningCompanion;
+                        const originalArchonInstall = launcher.installArchon;
+                        const originalCurseforgeInstall = launcher.curseforge.install;
+                        const originalCompanionPrepare = launcher.prepareKind;
+                        const selectedMode = curseforgeModes[curseforgeDropdown.get_selected()].id;
+                        const installedCompanions = new Set();
+                        const preparedCompanions = [];
+                        try {
+                            launcher.runningCompanion = () => [];
+                            launcher.executable = kind => ['archon', `curseforge-${selectedMode}`].includes(kind) ?
+                                (installedCompanions.has(kind) ? `/fixture/${kind}` : null) :
+                                originalCompanionExecutable.call(launcher, kind);
+                            launcher.installArchon = async () => { installedCompanions.add('archon'); };
+                            launcher.curseforge.install = async mode => { installedCompanions.add(`curseforge-${mode}`); };
+                            launcher.prepareKind = async kind => {
+                                preparedCompanions.push(kind);
+                                throw new Error('simulated companion launch');
+                            };
+                            checkRunningGames();
+                            archonButton.emit('clicked');
+                            await idle();
+                            if (buttonLabel(archonButton) !== 'Launch')
+                                throw new Error('Archon Install must switch to Launch.');
+                            archonButton.emit('clicked');
+                            await idle();
+                            curseforgeLaunchButton.emit('clicked');
+                            await idle();
+                            messageDialog('Install CurseForge?').response(Gtk.ResponseType.ACCEPT);
+                            await idle();
+                            if (buttonLabel(curseforgeLaunchButton) !== 'Launch')
+                                throw new Error('CurseForge Install must switch to Launch.');
+                            curseforgeLaunchButton.emit('clicked');
+                            await idle();
+                            if (preparedCompanions.join() !== `archon,curseforge-${selectedMode}`)
+                                throw new Error('Companion Launch buttons must launch the selected application.');
+                        } finally {
+                            launcher.executable = originalCompanionExecutable;
+                            launcher.runningCompanion = originalCompanionScan;
+                            launcher.installArchon = originalArchonInstall;
+                            launcher.curseforge.install = originalCurseforgeInstall;
+                            launcher.prepareKind = originalCompanionPrepare;
+                        }
                         const originalRunningCompanion = launcher.runningCompanion;
                         const originalStopCompanion = launcher.stopCompanion;
                         let companionStops = 0;
@@ -2219,6 +2458,60 @@ app.connect('activate', () => {
                         launcher.stopBattleNet = originalStopBattleNet;
                         runningBattleNet = previousRunningBattleNet;
                         refresh();
+                        const originalRepairPlan = drivers.planRepair;
+                        const originalRepair = drivers.repair;
+                        const originalResetBattleNet = launcher.resetBattleNet;
+                        const originalTroubleCompanion = launcher.runningCompanion;
+                        let repairs = 0;
+                        let resets = 0;
+                        try {
+                            launcher.runningGames = () => new Map();
+                            launcher.runningBattleNet = () => [];
+                            launcher.runningCompanion = () => [];
+                            launcher.resetBattleNet = async () => { resets++; };
+                            const fixture = {recommended: 'nvidia-driver-620-open',
+                                operations: ['Inst nvidia-driver-620-open (620 Ubuntu)'],
+                                secureBoot: 'SecureBoot enabled'};
+                            drivers.planRepair = async () => fixture;
+                            drivers.repair = async plan => {
+                                if (plan !== fixture)
+                                    throw new Error('Wrong NVIDIA repair plan.');
+                                repairs++;
+                            };
+                            const cancelledRepair = repairNvidia();
+                            await idle();
+                            const repairDialog = dialogByTitle('Repair NVIDIA drivers?');
+                            const repairBuffer = repairDialog?.get_content_area().get_first_child().get_child().get_buffer();
+                            if (!repairBuffer || !repairBuffer.get_text(repairBuffer.get_start_iter(), repairBuffer.get_end_iter(), true)
+                                .includes(fixture.operations[0]))
+                                throw new Error('NVIDIA confirmation must show the package plan.');
+                            repairDialog.response(Gtk.ResponseType.CANCEL);
+                            await cancelledRepair;
+                            const acceptedRepair = repairNvidia();
+                            await idle();
+                            dialogByTitle('Repair NVIDIA drivers?').response(Gtk.ResponseType.ACCEPT);
+                            await acceptedRepair;
+                            const cancelledReset = resetBattleNetAction();
+                            await idle();
+                            messageDialog('Reset Battle.net?').response(Gtk.ResponseType.CANCEL);
+                            await cancelledReset;
+                            const acceptedReset = resetBattleNetAction();
+                            await idle();
+                            messageDialog('Reset Battle.net?').response(Gtk.ResponseType.ACCEPT);
+                            await acceptedReset;
+                            if (repairs !== 1 || resets !== 1)
+                                throw new Error('Troubleshooting actions must require confirmation.');
+                        } finally {
+                            drivers.planRepair = originalRepairPlan;
+                            drivers.repair = originalRepair;
+                            launcher.resetBattleNet = originalResetBattleNet;
+                            launcher.runningGames = originalRunningGames;
+                            launcher.runningBattleNet = originalRunningBattleNet;
+                            launcher.runningCompanion = originalTroubleCompanion;
+                            runningGames = previousRunningGames;
+                            runningBattleNet = previousRunningBattleNet;
+                            refresh();
+                        }
                         await perform(async () => { throw new Error('simulated operation failure'); }, 'Test failure');
                         if (progress.get_opacity() !== 0 || !applicationMenu.get_sensitive() ||
                             status.get_label() !== 'Error: simulated operation failure')

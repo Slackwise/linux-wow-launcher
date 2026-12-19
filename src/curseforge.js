@@ -21,6 +21,17 @@ export class CurseForge {
         return modes;
     }
 
+    nativeIcon() {
+        for (const size of [512, 256, 128, 64, 48, 32, 24, 16]) {
+            for (const directory of GLib.get_system_data_dirs()) {
+                const filename = path(directory, 'icons', 'hicolor', `${size}x${size}`, 'apps', 'curseforge.png');
+                if (exists(filename))
+                    return filename;
+            }
+        }
+        return null;
+    }
+
     executable(mode) {
         if (mode === 'native')
             return this.launcher.distro()?.curseforgeNativeExecutable?.() ?? null;
@@ -61,10 +72,12 @@ export class CurseForge {
             throw new Error('The downloaded CurseForge file has an unexpected format.');
     }
 
-    async install(mode) {
+    async install(mode, reinstall = false) {
         if (!this.modes().some(option => option.id === mode))
             throw new Error('This CurseForge installation type is not supported on this distro.');
-        if (this.executable(mode)) {
+        if (this.launcher.runningCompanion(`curseforge-${mode}`).length)
+            throw new Error('Close the selected CurseForge version before installing or reinstalling it.');
+        if (this.executable(mode) && !reinstall) {
             this.launcher.report('CurseForge is already installed for this selection.');
             return;
         }
@@ -76,18 +89,23 @@ export class CurseForge {
             await this.launcher.temporary(async temp => {
                 const deb = path(temp, 'curseforge.deb');
                 await this.launcher.download(`${vendor}/curseforge-latest-linux.deb`, deb);
-                await adapter.installCurseforge(this.launcher, authorize, deb);
+                await adapter.installCurseforge(this.launcher, authorize, deb, reinstall);
             });
         } else if (mode === 'appimage') {
             const folder = path(this.root, 'curseforge');
             GLib.mkdir_with_parents(folder, 0o700);
+            if (await this.launcher.realPath(folder) !== path(await this.launcher.realPath(this.root), 'curseforge'))
+                throw new Error('Refusing to install outside the managed CurseForge folder.');
             const staging = path(folder, `.download-${GLib.uuid_string_random()}`);
             try {
                 await this.launcher.download(`${vendor}/curseforge-latest-linux.AppImage`, staging);
                 this.verifyHeader(staging, [[0, 0x7f], [1, 0x45], [2, 0x4c], [3, 0x46], [8, 0x41], [9, 0x49], [10, 0x02]]);
+                if (this.launcher.runningCompanion('curseforge-appimage').length)
+                    throw new Error('Close CurseForge before replacing it.');
                 Gio.File.new_for_path(staging).set_attribute_uint32('unix::mode', 0o755, Gio.FileQueryInfoFlags.NONE, null);
                 Gio.File.new_for_path(staging).move(
-                    Gio.File.new_for_path(path(folder, 'CurseForge.AppImage')), Gio.FileCopyFlags.NONE, null, null);
+                    Gio.File.new_for_path(path(folder, 'CurseForge.AppImage')),
+                    reinstall ? Gio.FileCopyFlags.OVERWRITE : Gio.FileCopyFlags.NONE, null, null);
             } finally {
                 if (exists(staging))
                     Gio.File.new_for_path(staging).delete(null);
@@ -107,6 +125,40 @@ export class CurseForge {
                 'CurseForge setup finished, but its executable was not found.');
         this.launcher.shortcuts();
         this.launcher.report('CurseForge installed. Add your WoW game folder in CurseForge if it is not detected.');
+    }
+
+    async uninstall(mode) {
+        if (!this.modes().some(option => option.id === mode))
+            throw new Error('This CurseForge installation type is not supported on this distro.');
+        if (this.launcher.runningCompanion(`curseforge-${mode}`).length)
+            throw new Error('Close the selected CurseForge version before uninstalling it.');
+        const executable = this.executable(mode);
+        if (!executable)
+            throw new Error('The selected CurseForge version is not installed.');
+        if (mode === 'native') {
+            const authorize = authorization(this.launcher);
+            if (!authorize)
+                throw new Error('System authorization is unavailable. Remove CurseForge using your package manager.');
+            await this.launcher.distro().uninstallCurseforge(this.launcher, authorize);
+        } else if (mode === 'appimage') {
+            const folder = GLib.path_get_dirname(executable);
+            const root = await this.launcher.realPath(this.root);
+            if (await this.launcher.realPath(folder) !== path(root, 'curseforge'))
+                throw new Error('Refusing to remove an AppImage outside the managed CurseForge folder.');
+            Gio.File.new_for_path(executable).delete(null);
+        } else {
+            const folder = GLib.path_get_dirname(executable);
+            const uninstaller = this.launcher.children(folder).find(name => /^uninstall curseforge\.exe$/i.test(name));
+            if (!uninstaller)
+                throw new Error('CurseForge uninstaller not found. Uninstall it from Windows settings in the Proton prefix.');
+            await this.launcher.execute(path(folder, uninstaller));
+        }
+        if (mode === 'windows' ? exists(executable) : this.executable(mode))
+            throw new Error('CurseForge is still installed. Complete its uninstaller or remove it using your package manager.');
+        if (mode === 'windows' && this.launcher.settings.curseforgeWindows === executable)
+            this.launcher.clearCurseforgeWindows(executable);
+        this.launcher.shortcuts();
+        this.launcher.report('CurseForge uninstalled. User settings were kept where supported by its uninstaller.');
     }
 
     async prepareLaunch(mode) {

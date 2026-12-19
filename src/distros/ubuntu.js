@@ -20,6 +20,29 @@ export function parseAptPolicy(output) {
 
 const nvidiaPackage = name => /^(?:nvidia-|libnvidia-|linux-(?:modules|objects|signatures)-nvidia-)/.test(name);
 
+function repairOperations(output, packages, nativeArchitecture) {
+    if (/reinstallation of .* (?:not possible|cannot be downloaded)|unable to locate package|broken packages/i.test(output))
+        throw new Error('APT cannot reinstall all requested NVIDIA packages. Repair the package repositories first.');
+    const operations = output.split('\n').filter(line => /^(?:Inst|Remv) /.test(line));
+    const summary = output.match(/^(\d+) upgraded, (\d+) newly installed, (?:(\d+) reinstalled, )?(\d+) to remove/m);
+    if (!summary || !operations.length ||
+        operations.filter(line => line.startsWith('Inst ')).length !== Number(summary[1]) + Number(summary[2]) + Number(summary[3] ?? 0) ||
+        operations.filter(line => line.startsWith('Remv ')).length !== Number(summary[4]))
+        throw new Error('Could not verify the NVIDIA package repair plan from APT.');
+    const unrelated = operations.filter(line => line.startsWith('Remv '))
+        .map(line => line.split(/\s+/)[1])
+        .filter(name => !/^(?:nvidia-|libnvidia-|xserver-xorg-video-nvidia-|linux-(?:modules|objects|signatures)-nvidia-)/.test(name));
+    if (unrelated.length)
+        throw new Error(`APT would remove unrelated packages: ${unrelated.join(', ')}. Use Ubuntu Additional Drivers instead.`);
+    const normalize = name => name.replace(new RegExp(`:${nativeArchitecture}$`), '');
+    const installed = new Set(operations.filter(line => line.startsWith('Inst '))
+        .map(line => normalize(line.split(/\s+/)[1])));
+    const missing = packages.filter(name => !installed.has(normalize(name)));
+    if (missing.length)
+        throw new Error(`APT would not reinstall these NVIDIA packages: ${missing.join(', ')}.`);
+    return operations;
+}
+
 export const ubuntu = {
     id: 'ubuntu',
     matches: os => os.id === 'ubuntu' || os.like.includes('ubuntu'),
@@ -28,7 +51,7 @@ export const ubuntu = {
     curseforgeNativeExecutable: () => GLib.file_test('/opt/CurseForge/curseforge', GLib.FileTest.EXISTS) ?
         '/opt/CurseForge/curseforge' : null,
 
-    async installCurseforge(launcher, authorize, deb) {
+    async installCurseforge(launcher, authorize, deb, reinstall = false) {
         if (!launcher.findProgram('dpkg-deb') || !this.manager(launcher))
             throw new Error('Installing CurseForge requires dpkg-deb and APT.');
         const name = (await launcher.run(['dpkg-deb', '-f', deb, 'Package'])).trim();
@@ -36,7 +59,19 @@ export const ubuntu = {
         if (name !== 'curseforge' || arch !== 'amd64')
             throw new Error('The downloaded package is not the expected x86_64 CurseForge package.');
         launcher.report('Requesting authorization to install the CurseForge package and its dependencies...');
-        await launcher.run([...authorize, this.manager(launcher), 'install', '-y', '--no-install-recommends', deb]);
+        await launcher.run([...authorize, this.manager(launcher), 'install', '-y', '--no-install-recommends',
+            ...(reinstall ? ['--reinstall'] : []), deb]);
+    },
+
+    async uninstallCurseforge(launcher, authorize) {
+        const manager = this.manager(launcher);
+        if (!manager)
+            throw new Error('APT is unavailable. Remove CurseForge using your package manager.');
+        const plan = await launcher.run([manager, '--simulate', 'remove', 'curseforge'], {env: {LC_ALL: 'C'}});
+        const removals = [...plan.matchAll(/^Remv\s+(\S+)/gm)].map(match => match[1]);
+        if (removals.some(name => name !== 'curseforge' && !name.startsWith('curseforge:')))
+            throw new Error(`APT would remove additional packages: ${removals.join(', ')}. Remove CurseForge manually.`);
+        await launcher.run([...authorize, manager, 'remove', '-y', 'curseforge']);
     },
 
     async installPackages(launcher, authorize, packages) {
@@ -153,6 +188,42 @@ export const ubuntu = {
         if (plan.onlyUpgrade)
             args.push('--only-upgrade');
         await launcher.run([...authorize, manager, ...args, ...plan.packages]);
+    },
+
+    async planNvidiaRepair(driver) {
+        const {launcher} = driver;
+        const manager = this.manager(launcher);
+        if (!manager || !launcher.findProgram('ubuntu-drivers') || !launcher.findProgram('dpkg-query') ||
+            !launcher.findProgram('dpkg'))
+            throw new Error('Ubuntu driver repair requires ubuntu-drivers, APT and dpkg.');
+        const devices = await launcher.run(['ubuntu-drivers', 'devices'], {env: {LC_ALL: 'C'}});
+        const recommendations = [...new Set([...devices.matchAll(/driver\s*:\s*(nvidia-driver-(\d+)(?:-server)?(?:-open)?)\s+.*\brecommended\b/g)]
+            .map(match => match[1]))];
+        if (recommendations.length !== 1)
+            throw new Error('Ubuntu did not report one unambiguous recommended NVIDIA driver. Use Additional Drivers to select one.');
+        const recommended = recommendations[0];
+        const branch = recommended.match(/^nvidia-driver-(\d+)/)[1];
+        const installed = (await launcher.run(['dpkg-query', '-W',
+            '-f=${binary:Package}\t${db:Status-Status}\t${Version}\n'])).split('\n')
+            .map(line => line.split('\t')).filter(([, state]) => state === 'installed').map(([name]) => name);
+        const branchPackage = new RegExp(`^(?:nvidia-|libnvidia-|xserver-xorg-video-nvidia-|linux-(?:modules|objects|signatures)-nvidia-)[a-z0-9+.-]*${branch}(?:[^0-9]|$)`);
+        const packages = [...new Set([recommended, ...installed.filter(name =>
+            branchPackage.test(name) || /^(?:nvidia-settings|nvidia-prime|libnvidia-egl-(?:wayland|gbm)\d*)(?::[a-z0-9]+)?$/.test(name))])].sort();
+        const nativeArchitecture = (await launcher.run(['dpkg', '--print-architecture'])).trim();
+        if (!/^[a-z0-9]+$/.test(nativeArchitecture))
+            throw new Error('Could not determine the native package architecture.');
+        const output = await launcher.run([manager, '--simulate', 'install', '--reinstall', ...packages], {env: {LC_ALL: 'C'}});
+        const operations = repairOperations(output, packages, nativeArchitecture);
+        let secureBoot = 'Secure Boot status unavailable; check Ubuntu firmware settings.';
+        if (launcher.findProgram('mokutil')) {
+            const result = await launcher.runResult(['mokutil', '--sb-state'], [0, 1]);
+            secureBoot = result.output.trim() || secureBoot;
+        }
+        return {recommended, packages, operations, secureBoot};
+    },
+
+    async repairNvidia(launcher, authorize, plan) {
+        await launcher.run([...authorize, this.manager(launcher), 'install', '--reinstall', '-y', ...plan.packages]);
     },
 
     previewDriverUpdate() {
