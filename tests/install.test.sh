@@ -70,7 +70,8 @@ STUB
     [[ $(wc -l < "$fixture/packages.log") == "$before" ]]
 done
 
-LWL_RELEASE_VERSION=v1.2.3 bash "$source_dir/scripts/package.sh" "$fixture/release"
+expected_version=$(<"$source_dir/VERSION")
+LWL_RELEASE_VERSION="$expected_version" bash "$source_dir/scripts/package.sh" "$fixture/release"
 rm "$fixture/bin/curl"
 cat > "$fixture/bin/curl" <<'STUB'
 #!/bin/bash
@@ -100,7 +101,7 @@ run_release_installer() {
 output=$(run_release_installer)
 [[ $output == *'Downloading the latest GitHub release'* && $output == *'Verifying the release archive.'* ]]
 [[ $output == *'Extracting the verified archive.'* && $output == *"$completion" ]]
-[[ $(<"$fixture/data/linux-wow-launcher/app/VERSION") == v1.2.3 ]]
+[[ $(<"$fixture/data/linux-wow-launcher/app/VERSION") == "$expected_version" ]]
 mkdir -p "$fixture/data/linux-wow-launcher/games"
 printf 'game' > "$fixture/data/linux-wow-launcher/games/user-data"
 before=$(wc -l < "$fixture/packages.log")
@@ -109,7 +110,7 @@ output=$(run_release_installer)
 [[ $(wc -l < "$fixture/packages.log") == "$before" ]]
 [[ $(<"$fixture/data/linux-wow-launcher/games/user-data") == 'game' ]]
 run_installer >/dev/null
-[[ ! -e "$fixture/data/linux-wow-launcher/app/VERSION" ]]
+[[ $(<"$fixture/data/linux-wow-launcher/app/VERSION") == "$expected_version" ]]
 printf '%064d  linux-wow-launcher.tar.gz\n' 0 > "$fixture/release/SHA256SUMS"
 if run_release_installer >"$fixture/failed-release.log" 2>&1; then
     echo "Installer accepted an invalid release checksum." >&2
@@ -171,7 +172,7 @@ if command -v gjs >/dev/null && gjs -c 'imports.gi.versions.Gtk="4.0"; imports.g
     [[ $original_icon == "$fixture/data/icons/hicolor/scalable/apps/"*.svg && -f $original_icon ]]
     mkdir -p "$fixture/alternate"
     cp -r "$source_dir/src" "$source_dir/data" "$source_dir/bin" "$source_dir/scripts" \
-        "$source_dir/LICENSE" "$fixture/alternate/"
+        "$source_dir/LICENSE" "$source_dir/VERSION" "$fixture/alternate/"
     printf '\n' >> "$fixture/alternate/data/io.github.Slackwise.LinuxWoWLauncher.svg"
     printf '[Desktop Entry]\nType=Application\nIcon=%s\n' "$original_icon" > \
         "$fixture/data/applications/io.github.Slackwise.LinuxWoWLauncher.battlenet.desktop"

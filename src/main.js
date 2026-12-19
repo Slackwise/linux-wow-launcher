@@ -7,6 +7,7 @@ import {DriverUpdates} from './drivers.js';
 import {notificationPreview, publishUpdateNotifications} from './notifications.js';
 import {runUpdateChecks, UpdateSchedule} from './update-schedule.js';
 import {Tray} from './tray.js';
+import {readVersion} from './self-update.js';
 
 const args = ARGV;
 const smokeTest = args.includes('--smoke-test');
@@ -1587,6 +1588,12 @@ app.connect('activate', () => {
         }
         .launcher-row { padding: 12px; min-height: 48px; }
         .launcher-description { font-size: 0.9em; }
+        .launcher-version {
+            padding: 3px 8px;
+            border-radius: 12px;
+            background-color: alpha(@theme_fg_color, 0.10);
+            font-size: 0.85em;
+        }
         .launcher-status {
             border-top: 1px solid alpha(@theme_fg_color, 0.16);
             padding: 12px 24px;
@@ -1609,7 +1616,20 @@ app.connect('activate', () => {
         orientation: Gtk.Orientation.VERTICAL, spacing: 24,
         margin_top: 24, margin_bottom: 24, margin_start: 24, margin_end: 24,
     });
+    const versionFile = Gio.File.new_for_uri(import.meta.url).get_parent().get_parent().get_child('VERSION').get_path();
+    const appVersion = readVersion(versionFile);
+    const versionBadge = new Gtk.Label({label: appVersion ?? 'Unversioned',
+        halign: Gtk.Align.END, valign: Gtk.Align.START});
+    versionBadge.add_css_class('launcher-version');
+    versionBadge.set_tooltip_text(appVersion ? `Linux WoW Launcher ${appVersion}` : 'Launcher version is unavailable');
     const battleNetSection = preferencesGroup('Battle.net', 'Install and manage Blizzard games with Proton-CachyOS.');
+    const badgeSpace = new Gtk.Box();
+    const badgeSize = new Gtk.SizeGroup({mode: Gtk.SizeGroupMode.HORIZONTAL});
+    badgeSize.add_widget(versionBadge);
+    badgeSize.add_widget(badgeSpace);
+    battleNetSection.heading.append(badgeSpace);
+    const battleNetOverlay = new Gtk.Overlay({child: battleNetSection.group});
+    battleNetOverlay.add_overlay(versionBadge);
     const {row: battleNetRow, actions: battleNetActions} = actionRow('Battle.net Launcher',
         'Sign in, install games, and manage updates.', 'applications-internet-symbolic', 'battlenet');
     battleNetButton = button('Install', battleNetAction);
@@ -1617,7 +1637,7 @@ app.connect('activate', () => {
     const battleNetMenu = menuButton(menuModels.battleNet, 'Battle.net actions');
     battleNetActions.append(battleNetMenu);
     battleNetSection.list.append(battleNetRow);
-    box.append(battleNetSection.group);
+    box.append(battleNetOverlay);
     const gameSection = preferencesGroup('World of Warcraft', 'Launch a client, or find an existing installation.');
     const gameFrame = gameSection.group;
     const gameBox = gameSection.list;
@@ -1859,6 +1879,13 @@ app.connect('activate', () => {
             if (!window.get_resizable() || header.get_decoration_layout() !== withoutMaximize(gtkSettings.gtk_decoration_layout) ||
                 withoutMaximize('close,maximize:minimize,maximize') !== 'close:minimize')
                 throw new Error('The window must remain resizable without a maximize button on either side.');
+            if (versionBadge.get_label() !== (appVersion ?? 'Unversioned') ||
+                versionBadge.get_parent() !== battleNetOverlay || box.get_first_child() !== battleNetOverlay ||
+                battleNetOverlay.get_measure_overlay(versionBadge) || versionBadge.get_halign() !== Gtk.Align.END ||
+                versionBadge.get_valign() !== Gtk.Align.START ||
+                battleNetOverlay.get_height() !== battleNetSection.group.get_height() ||
+                badgeSpace.get_width() < versionBadge.get_width())
+                throw new Error('The version badge must float at the top right without shifting or overlapping the content.');
             if (externalSection.heading.get_first_child().get_first_child().get_label() !== 'External Apps' ||
                 externalBox.get_first_child() !== curseforgeRow || curseforgeRow.get_next_sibling() !== archonRow)
                 throw new Error('External Apps must group CurseForge above Archon.');

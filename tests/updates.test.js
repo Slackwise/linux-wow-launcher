@@ -4,7 +4,6 @@ import {DriverUpdates} from '../src/drivers.js';
 import {parseAptPolicy} from '../src/distros/ubuntu.js';
 import {parseArchUpdates} from '../src/distros/arch.js';
 import {fedora, parseRpmPackages} from '../src/distros/fedora.js';
-import {latestScheduledDate, runUpdateChecks, UpdateSchedule} from '../src/update-schedule.js';
 import {SelfUpdate} from '../src/self-update.js';
 
 function assert(condition, message) {
@@ -31,6 +30,7 @@ try {
         GLib.setenv('XDG_CONFIG_HOME', `${temporary}/config`, true);
     }
     const {Launcher} = await import('../src/core.js');
+    const {latestScheduledDate, runUpdateChecks, UpdateSchedule} = await import('../src/update-schedule.js');
     if (ARGV[0] === '--system-check') {
         const launcher = new Launcher(print);
         const [proton, umu, driver] = await Promise.all([
@@ -80,8 +80,15 @@ try {
         GLib.file_set_contents(bin, 'old wrapper');
         GLib.file_set_contents(`${root}/game-data`, 'keep');
         const repository = Gio.File.new_for_uri(import.meta.url).get_parent().get_parent().get_path();
+        const packageSource = `${temporary}/package-source`;
+        GLib.mkdir_with_parents(packageSource, 0o700);
+        await selfBackend.run(['cp', '-a', '--', ...['src', 'bin', 'data', 'scripts', 'install.sh', 'README.md', 'LICENSE']
+            .map(name => `${repository}/${name}`), packageSource]);
+        GLib.file_set_contents(`${packageSource}/VERSION`, 'v2\n');
         const releaseDir = `${temporary}/release`;
-        await selfBackend.run(['bash', `${repository}/scripts/package.sh`, releaseDir], {env: {LWL_RELEASE_VERSION: 'v2'}});
+        await selfBackend.run(['bash', `${packageSource}/scripts/package.sh`, releaseDir], {env: {LWL_RELEASE_VERSION: 'v2'}});
+        await rejects(() => selfBackend.run(['bash', `${packageSource}/scripts/package.sh`, releaseDir],
+            {env: {LWL_RELEASE_VERSION: 'v3'}}), 'does not match');
         const archive = `${releaseDir}/linux-wow-launcher.tar.gz`;
         const digest = (await selfBackend.run(['sha256sum', archive])).split(/\s/)[0];
         const appRelease = {tag_name: 'v2', assets: [{
@@ -115,6 +122,12 @@ try {
             assert(GLib.file_test(`${app}/data/${name}.png`, GLib.FileTest.EXISTS),
                 `Update must install bundled ${name} artwork`);
         assert(!(await self.check()).updateAvailable, 'Installed release must not be offered again');
+        GLib.file_set_contents(`${app}/VERSION`, 'v10\n');
+        assert(!(await self.check()).updateAvailable, 'An older release must not replace a newer source installation');
+        GLib.file_set_contents(`${app}/VERSION`, 'v1\n');
+        selfBackend.release = async () => ({...appRelease, tag_name: 'v10'});
+        assert((await self.check()).updateAvailable, 'Integer versions must compare numerically');
+        selfBackend.release = async () => appRelease;
         GLib.unlink(`${app}/VERSION`);
         assert((await self.check()).installedVersion === null && (await self.check()).updateAvailable,
             'Older unversioned installations must be offered an update');

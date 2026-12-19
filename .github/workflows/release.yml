@@ -1,7 +1,7 @@
 name: Validate and package
 on:
   push:
-    branches: [main]
+    branches: [dev]
     tags: ['v*']
   pull_request:
   workflow_dispatch:
@@ -18,8 +18,9 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gjs gir1.2-gtk-4.0 xvfb dbus-x11 desktop-file-utils shellcheck
       - name: Validate scripts and backend
         run: |
-          shellcheck install.sh bin/linux-wow-launcher scripts/package.sh tests/install.test.sh
+          shellcheck install.sh bin/linux-wow-launcher scripts/package.sh tests/install.test.sh tests/release.test.sh
           bash tests/install.test.sh
+          bash tests/release.test.sh
           gjs -m tests/core.test.js
           gjs -m tests/maintenance.test.js
           gjs -m tests/updates.test.js

@@ -2,6 +2,20 @@
     "version": "2.0.0",
     "tasks": [
         {
+            "label": "Release: Bump Version",
+            "type": "process",
+            "command": "perl",
+            "args": ["${workspaceFolder}/scripts/release.pl", "--bump"],
+            "problemMatcher": []
+        },
+        {
+            "label": "Release: Publish to GitHub",
+            "type": "process",
+            "command": "perl",
+            "args": ["${workspaceFolder}/scripts/release.pl"],
+            "problemMatcher": []
+        },
+        {
             "label": "App: Install Linux WoW Launcher",
             "type": "process",
             "command": "bash",

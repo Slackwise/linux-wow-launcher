@@ -284,8 +284,9 @@ When a launcher update is available, review it and choose **Update**. The app
 checks the release archive against GitHub's published SHA-256 digest and
 replaces its user-local files, preserving games, settings and compatibility
 tools. Restart the launcher to use the new version. Release tags are included
-in packaged builds; older installations and source builds have an unknown
-version and are offered the latest release. Updating changes the installed
+in packaged and source installations; older installations without a version
+file are offered the latest release. A newer source version is not offered an
+older numbered release. Updating changes the installed
 copy, not a development checkout. As with the installer, the digest verifies
 integrity, not an independent publisher signature.
 
@@ -461,6 +462,7 @@ gjs -m tests/core.test.js
 gjs -m tests/maintenance.test.js
 gjs -m tests/updates.test.js
 bash tests/install.test.sh
+bash tests/release.test.sh
 gjs -m src/main.js --smoke-test
 dbus-run-session -- gjs -m tests/notifications.test.js
 bash scripts/package.sh
@@ -470,9 +472,26 @@ bash install.sh --from-source="$PWD"
 The smoke test opens the real GTK window and exits automatically. CI uses Xvfb
 for a headless display. It does not download or run proprietary Windows apps.
 The workflow validates and uploads `linux-wow-launcher.tar.gz`, `SHA256SUMS`,
-and `install.sh` on pushes/PRs. Pushing a `v*` tag publishes them as a GitHub
-release, enabling the copy/paste installer. The archive contains interpreted
-source and an SVG; there is no application build step.
+and `install.sh` on pushes to `dev` and PRs. A matching `v<number>` tag
+publishes a GitHub release. The archive contains interpreted source and an
+SVG; there is no application build step.
+
+The tracked `VERSION` file contains the release tag (for example `v1`), also
+shown at the top of the window. To release, use the VS Code **Release: Publish to
+GitHub** task or run `perl scripts/release.pl` from a clean development branch.
+The script checks the latest published release through GitHub's API. If the
+version is not greater, it prompts for a new integer, updates `VERSION`, and
+stops so you can review and commit it. The **Release: Bump Version** task
+(`perl scripts/release.pl --bump`) does this separately.
+
+After committing, run the release task again. It confirms the commit, creates
+an annotated tag, and atomically pushes that tag and the commit to `origin/prod`.
+If `prod` has diverged, publishing requires typing `overwrite prod` and uses a
+force-with-lease push; the old branch history may become unreachable, but
+existing tags are not moved. A concurrent change to `prod` aborts the push.
+The local branch is not switched or reset. If a push fails, inspect the remote
+before removing the local tag and retrying. GitHub API access and Git push
+credentials are required.
 
 Runtime distro behavior lives in [src/distros/](src/distros/): separate Ubuntu,
 Arch/CachyOS and Fedora adapters handle package dependencies and NVIDIA checks.

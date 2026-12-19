@@ -5,6 +5,25 @@ const path = (...parts) => GLib.build_filenamev(parts);
 const exists = filename => GLib.file_test(filename, GLib.FileTest.EXISTS);
 const versionPattern = /^v[0-9A-Za-z][0-9A-Za-z._+-]*$/;
 
+export function readVersion(filename) {
+    if (!exists(filename))
+        return null;
+    const [, bytes] = GLib.file_get_contents(filename);
+    const version = new TextDecoder().decode(bytes).trim();
+    if (!versionPattern.test(version))
+        throw new Error('Launcher version information is invalid.');
+    return version;
+}
+
+function updateAvailable(installed, latest) {
+    const currentNumber = installed?.match(/^v([1-9][0-9]*)$/)?.[1];
+    const latestNumber = latest.match(/^v([1-9][0-9]*)$/)?.[1];
+    if (currentNumber && latestNumber)
+        return latestNumber.length > currentNumber.length ||
+            (latestNumber.length === currentNumber.length && latestNumber > currentNumber);
+    return installed !== latest;
+}
+
 export class SelfUpdate {
     constructor(launcher, root, installDesktop) {
         this.launcher = launcher;
@@ -13,14 +32,7 @@ export class SelfUpdate {
     }
 
     installedVersion() {
-        const filename = path(this.root, 'app', 'VERSION');
-        if (!exists(filename))
-            return null;
-        const [, bytes] = GLib.file_get_contents(filename);
-        const version = new TextDecoder().decode(bytes).trim();
-        if (!versionPattern.test(version))
-            throw new Error('Installed launcher version information is invalid.');
-        return version;
+        return readVersion(path(this.root, 'app', 'VERSION'));
     }
 
     asset(release) {
@@ -39,7 +51,7 @@ export class SelfUpdate {
         this.asset(release);
         const installedVersion = this.installedVersion();
         return {release, installedVersion, latestVersion: release.tag_name,
-            updateAvailable: installedVersion !== release.tag_name};
+            updateAvailable: updateAvailable(installedVersion, release.tag_name)};
     }
 
     async install(release) {
