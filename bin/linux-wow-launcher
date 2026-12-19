@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n "${LINUX_WOW_LAUNCHER_SOURCE:-}" ]]; then
+    source_dir=$LINUX_WOW_LAUNCHER_SOURCE
+else
+    source_dir="${XDG_DATA_HOME:-$HOME/.local/share}/linux-wow-launcher/app"
+fi
+exec gjs -m "$source_dir/src/main.js" "$@"

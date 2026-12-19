@@ -1,0 +1,177 @@
+# Linux WoW Launcher
+
+A GTK 4 desktop app written in JavaScript (GJS). No compilation, npm, Electron,
+Steam installation, or system Wine is required.
+
+## Install
+
+After the first `v*` GitHub release is published, copy and paste:
+
+```sh
+curl -fLsS https://github.com/Slackwise/linux-wow-launcher/releases/latest/download/install.sh -o /tmp/linux-wow-launcher-install.sh && bash /tmp/linux-wow-launcher-install.sh
+```
+
+For inspection before execution, download the script, read it, then run it.
+The default installer installs only missing base dependencies for the GTK app
+and its downloads. The app asks before installing missing Python or 7-Zip
+packages when you request a feature that needs them. Advanced installation
+flags `--gaming` and `--archon` can still prepare those dependencies up front.
+Re-running the installer updates the app without removing games or settings.
+The release archive is SHA-256 checked before installation. This checks
+integrity, not an independent publisher signature.
+
+Supported targets are **x86_64 Ubuntu 26.04, Arch Linux, and CachyOS**.
+The installer also recognizes Fedora's package manager. Other distributions
+can run it after manually providing the missing dependencies; universal
+compatibility is not guaranteed.
+
+Only missing dependencies are requested from the system package manager:
+
+| Feature | Dependencies |
+| --- | --- |
+| Window and downloads | GJS, GTK 4 introspection, curl, tar, xz, coreutils |
+| Proton outside Steam | Existing `umu-run`, or Python 3 for the downloaded portable UMU |
+| Windows Archon extraction | 7-Zip (`7zz` or `7z`) |
+
+Ubuntu uses APT (`gjs`, `gir1.2-gtk-4.0`, `curl`, `tar`, `xz-utils`, `coreutils`).
+Arch and CachyOS use pacman (`gjs`, `gtk4`, `curl`, `tar`, `xz`, `coreutils`).
+For optional features, the app installs `python3` on Ubuntu or `python` on
+Arch/CachyOS, and `7zip` on either, only if their commands are missing.
+An existing system UMU skips the portable UMU Python check.
+
+System package installation requires administrator authorization; the base
+installer uses sudo. Application files never need elevated privileges.
+Inside the app, package installation requires confirmation and a system
+authorization prompt using `pkexec` (normally available on GNOME), or
+`sudo -A` when an askpass helper is configured. If neither is available,
+the app reports the required package so you can install it manually.
+Nothing downloads Proton or Windows apps just by installing or opening the UI.
+An appropriate Vulkan-capable graphics driver must already be installed.
+UMU downloads Valve's matching Steam Linux Runtime on first execution.
+That runtime and Proton require substantial disk space, internet access and
+working unprivileged namespaces; locked-down container environments may not work.
+
+## Use
+
+1. Open **Linux WoW Launcher** from the application menu.
+2. Click **Install Battle.net**. The latest stable generic x86_64
+   Proton-CachyOS SLR build and portable UMU are downloaded if absent.
+   Complete Blizzard's Windows setup and close Battle.net to finish the operation.
+3. Launch Battle.net and install official WoW / WoW Forever there.
+4. Use **Select WoW .exe** and **Select Forever .exe** to choose existing clients,
+   including clients on another disk. Default `_retail_` / `_forever_` clients
+   in the managed prefix are also detected automatically.
+5. Click **Install / update Archon**. Like the referenced
+   [Archon updater](https://github.com/Slackwise/archon-linux-updater), this
+   extracts the Windows NSIS installer and its `$PLUGINSDIR/app-64.7z` payload.
+   It runs the resulting Windows Archon executable through the same Proton prefix.
+
+Application-menu icons directly launch Battle.net, WoW, WoW Forever and Archon
+through Proton, without first opening the launcher window. Use the **ellipsis
+utilities menu > Recreate desktop icons** after installing games or deleting
+shortcuts. It recreates the launcher entry, installed-client entries and artwork.
+These are standard `.desktop` entries, not
+files copied to the physical desktop (GNOME desktop-icon support is optional).
+The included icon is original artwork, not Blizzard or Archon branding.
+
+Archon discovers `C:\Program Files (x86)\World of Warcraft\_retail_` and
+`_forever_` on a fresh profile. Selecting external clients creates symlinks at
+those locations so its own discovery points to the real client folders, including
+their Logs and Interface directories. Actual game folders are never overwritten.
+Existing manually overridden Archon paths are preserved; change them in Archon's
+Settings if necessary. This does not promise Windows-only overlay/process
+injection features will work on Linux. Close Archon and other Windows apps before
+updating Archon or Proton.
+
+### Utilities and maintenance
+
+The ellipsis menu provides:
+
+- **Reset Battle.net configs and state:** clears Battle.net user settings,
+  login state, Agent data, Blizzard caches and Battle.net-specific registry
+  sections in the launcher-owned prefix. It preserves launcher binaries, WoW
+  files/settings, Archon and other registry sections.
+- **Reset and reinstall Battle.net:** downloads the current installer first,
+  then resets state and removes old launcher binaries. Complete the Windows
+  installer again. A failed initial download leaves the existing launcher intact.
+- **Back up / restore WoW settings:** saves each client's `WTF` and `Interface`
+  folders (including addons) outside the game install. Restore replaces rather
+  than merges those folders, automatically backs up current settings, and rolls
+  back replacement failures. Backups can be restored after reinstalling and
+  selecting the client again.
+- **Delete WoW game files:** shows the actual resolved install root and requires
+  confirmation before deleting **everything in that root**, including shared
+  Data, all editions, settings and addons. This also applies to externally
+  selected installs. Back up settings first. Backups stored by this app are kept.
+  Install the game again using Battle.net.
+- **Recreate desktop icons:** recreates the launcher and installed-client entries
+  and the original icon artwork; missing clients have their stale entries removed.
+
+Maintenance actions are unavailable while this launcher has Windows applications
+running. Close applications launched by Steam, Faugus or other tools yourself
+before proceeding; the app does not terminate them.
+
+### Locate and move existing installations
+
+Use **Find, locate or move WoW installs** to scan native, Snap and Flatpak Steam
+prefixes, Steam's additional libraries from `libraryfolders.vdf`, `~/Faugus/`,
+and UMU-style prefixes under `~/Games/` and `~/Games/umu/`. These are bounded
+standard-location scans, not a recursive scan of every disk. Use **Browse** for
+custom locations. For a legacy root-level executable, select its WoW/Forever
+edition in the picker.
+
+Choose **Use existing files** to update shortcuts and Archon paths without moving
+the install, or **Move into launcher** to preview and confirm relocation.
+The entire install root moves to the app's `games/World of Warcraft/` (or
+`games/World of Warcraft Forever/` for a Forever-only install). Selecting
+`_retail_` or `_forever_` also includes their parent install and shared Data.
+Existing destinations are never merged or overwritten. Across filesystems,
+the app copies into staging before committing and removing the original.
+A symlink remains at the old path for existing launchers; client selections,
+shortcuts and Archon discovery paths are updated. Battle.net may still require
+**Locate Game** to register the moved install.
+
+Downloads use upstream HTTPS endpoints. GitHub release downloads require their
+published SHA-256 digests; missing/changed assets or failed checksums are errors,
+not silent substitutions. Blizzard's dynamic installer does not publish a
+GitHub digest and is fetched directly over HTTPS. No Windows client binaries
+are redistributed in this project's releases.
+
+## Locations
+
+- App, Proton versions, UMU, Archon metadata and shared Wine prefix:
+  `${XDG_DATA_HOME:-~/.local/share}/linux-wow-launcher/`
+- Settings: `${XDG_CONFIG_HOME:-~/.config}/linux-wow-launcher/settings.json`
+- Moved games and settings backups: `games/` and `backups/` inside the app's data directory
+- Entry point: `~/.local/bin/linux-wow-launcher`
+- Application icons/entries: the XDG data directory's `icons/` and `applications/`
+- UMU's runtime cache: `~/.local/share/umu` (managed by UMU)
+
+Proton updates retain earlier versions and the prefix; they do not migrate or
+delete game installations. All clients share the launcher-owned prefix.
+Third-party prefix configuration is not imported or reset. An explicitly
+confirmed move replaces only its original WoW directory with a symlink.
+Launch errors appear in the window or as a desktop notification for direct
+shortcuts, and commands print diagnostics to stderr.
+
+## Develop and release
+
+```sh
+gjs -m src/main.js
+gjs -m tests/core.test.js
+gjs -m tests/maintenance.test.js
+bash tests/install.test.sh
+gjs -m src/main.js --smoke-test
+bash scripts/package.sh
+bash install.sh --from-source="$PWD"
+```
+
+The smoke test opens the real GTK window and exits automatically. CI uses Xvfb
+for a headless display. It does not download or run proprietary Windows apps.
+The workflow validates and uploads `linux-wow-launcher.tar.gz`, `SHA256SUMS`,
+and `install.sh` on pushes/PRs. Pushing a `v*` tag publishes them as a GitHub
+release, enabling the copy/paste installer. The archive contains interpreted
+source and an SVG; there is no application build step.
+
+Third-party applications retain their own licenses. See [LICENSE](LICENSE)
+for this repository's license.

@@ -1,0 +1,43 @@
+name: Validate and package
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gjs gir1.2-gtk-4.0 xvfb dbus-x11 desktop-file-utils shellcheck
+      - name: Validate scripts and backend
+        run: |
+          shellcheck install.sh bin/linux-wow-launcher scripts/package.sh tests/install.test.sh
+          bash tests/install.test.sh
+          gjs -m tests/core.test.js
+          gjs -m tests/maintenance.test.js
+      - name: Open a GTK window
+        run: xvfb-run -a dbus-run-session -- gjs -m src/main.js --smoke-test
+      - name: Package source (no compilation)
+        run: bash scripts/package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-wow-launcher
+          path: |
+            dist/linux-wow-launcher.tar.gz
+            dist/SHA256SUMS
+            dist/install.sh
+          if-no-files-found: error
+      - name: Publish tagged release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/linux-wow-launcher.tar.gz dist/SHA256SUMS dist/install.sh --verify-tag --generate-notes
+    permissions:
+      contents: write

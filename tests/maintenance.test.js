@@ -1,0 +1,185 @@
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+
+const temporary = GLib.dir_make_tmp('linux-wow-launcher-maintenance-tests-XXXXXX');
+const home = `${temporary}/home`;
+GLib.mkdir_with_parents(home, 0o700);
+GLib.setenv('HOME', home, true);
+GLib.setenv('XDG_DATA_HOME', `${home}/.local/share`, true);
+GLib.setenv('XDG_CONFIG_HOME', `${home}/.config`, true);
+const {Launcher, ROOT, APP_ID, exists, readJson, stripBattleNetRegistry} = await import('../src/core.js');
+
+function assert(condition, message) {
+    if (!condition)
+        throw new Error(message);
+}
+
+function file(filename, contents = '') {
+    GLib.mkdir_with_parents(GLib.path_get_dirname(filename), 0o700);
+    GLib.file_set_contents(filename, contents);
+}
+
+function text(filename) {
+    const [, bytes] = GLib.file_get_contents(filename);
+    return new TextDecoder().decode(bytes);
+}
+
+async function rejects(operation, expected) {
+    try {
+        await operation();
+    } catch (error) {
+        assert(error.message.includes(expected), error.message);
+        return;
+    }
+    throw new Error(`Expected error: ${expected}`);
+}
+
+function install(root, editions = ['_retail_', '_forever_']) {
+    for (const edition of editions)
+        file(`${root}/${edition}/Wow.exe`, `client ${edition}`);
+    file(`${root}/Data/data.bin`, 'shared game data');
+    return root;
+}
+
+let failure = false;
+await Promise.resolve().then(async () => {
+    assert(GLib.get_home_dir() === home && ROOT.startsWith(home), 'Tests must use isolated user directories');
+    const backend = new Launcher();
+    const steam = `${home}/.local/share/Steam`;
+    const native = install(`${steam}/steamapps/compatdata/123/pfx/drive_c/Program Files (x86)/World of Warcraft`);
+    const extraLibrary = `${temporary}/external-library`;
+    const extra = install(`${extraLibrary}/steamapps/compatdata/456/pfx/drive_c/Program Files/World of Warcraft`, ['_retail_']);
+    file(`${steam}/steamapps/libraryfolders.vdf`, `"libraryfolders" { "1" { "path" "${extraLibrary}" } }`);
+    GLib.mkdir_with_parents(`${home}/.steam`, 0o700);
+    Gio.File.new_for_path(`${home}/.steam/steam`).make_symbolic_link(steam, null);
+    const faugus = install(`${home}/Faugus/battlenet/drive_c/Program Files (x86)/World of Warcraft`);
+    const umu = install(`${home}/Games/umu/umu-default/drive_c/Program Files (x86)/World of Warcraft`, ['_forever_']);
+    const flatpak = install(`${home}/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/compatdata/789/pfx/drive_c/Program Files (x86)/World of Warcraft`);
+    const detected = await backend.discoverWowInstalls();
+    assert(detected.length === 5, 'Discovery must deduplicate physical Steam aliases');
+    for (const root of [native, extra, faugus, umu, flatpak])
+        assert(detected.some(candidate => candidate.root === root), `Missing launcher install: ${root}`);
+    assert(backend.describeWowInstall(`${native}/_retail_`).root === native, 'Edition selection must include shared Data');
+    backend.setClients(backend.describeWowInstall(native).clients);
+
+    file(`${native}/_retail_/WTF/Config.wtf`, 'original settings');
+    file(`${native}/_retail_/Interface/AddOns/Test/addon.lua`, 'original addon');
+    const backup = await backend.backupWowSettings('wow');
+    assert(text(`${backup}/WTF/Config.wtf`) === 'original settings', 'Backup must contain settings');
+    assert(text(`${backup}/Interface/AddOns/Test/addon.lua`) === 'original addon', 'Backup must contain addons');
+    file(`${native}/_retail_/WTF/Config.wtf`, 'new settings');
+    file(`${native}/_retail_/Interface/extra.txt`, 'stale file');
+    await backend.restoreWowSettings('wow', backup);
+    assert(text(`${native}/_retail_/WTF/Config.wtf`) === 'original settings', 'Restore must replace settings');
+    assert(!exists(`${native}/_retail_/Interface/extra.txt`), 'Restore must not merge stale settings');
+    assert(backend.settingsBackups('wow').length === 2, 'Restore must preserve current settings in another backup');
+    file(`${native}/_retail_/WTF/Config.wtf`, 'keep on failure');
+    const realRun = backend.run.bind(backend);
+    let failRestore = true;
+    backend.run = async argv => {
+        if (failRestore && argv[0] === 'mv' && argv.at(-2).includes('.lwl-restore-') &&
+            argv.at(-2).endsWith('/Interface') && argv.at(-1).endsWith('/_retail_/Interface')) {
+            failRestore = false;
+            throw new Error('simulated restore failure');
+        }
+        return realRun(argv);
+    };
+    await rejects(() => backend.restoreWowSettings('wow', backup), 'simulated restore failure');
+    assert(text(`${native}/_retail_/WTF/Config.wtf`) === 'keep on failure', 'Failed restore must roll back settings');
+    assert(exists(`${native}/_retail_/Interface/AddOns/Test/addon.lua`), 'Failed restore must roll back addons');
+    backend.run = realRun;
+    await rejects(() => backend.restoreWowSettings('forever', backup), 'belonging to this client');
+
+    const registry = 'WINE REGISTRY Version 2\n\n' +
+        '[Software\\\\Blizzard Entertainment\\\\Battle.net] 1\n"token"="erase"\n\n' +
+        '[Software\\\\Blizzard Entertainment\\\\World of Warcraft] 2\n"setting"="keep"\n\n' +
+        '[Software\\\\WOW6432Node\\\\Blizzard Entertainment\\\\Battle.net\\\\State] 3\n"x"="erase"\n';
+    const cleaned = stripBattleNetRegistry(registry);
+    assert(!cleaned.includes('"erase"') && cleaned.includes('"keep"'), 'Reset must isolate Battle.net registry sections');
+    const drive = `${backend.prefix}/drive_c`;
+    const battle = `${drive}/Program Files (x86)/Battle.net/Battle.net Launcher.exe`;
+    file(battle, 'old launcher');
+    file(`${backend.prefix}/user.reg`, registry);
+    file(`${drive}/ProgramData/Battle.net/Agent/state`, 'agent state');
+    file(`${drive}/users/steamuser/AppData/Roaming/Battle.net/settings`, 'login state');
+    file(`${drive}/users/steamuser/AppData/Roaming/archon/config.json`, '{}');
+    await backend.resetBattleNet();
+    assert(!exists(`${drive}/ProgramData/Battle.net`) &&
+        !exists(`${drive}/users/steamuser/AppData/Roaming/Battle.net`), 'Reset must remove Agent and user state');
+    assert(text(battle) === 'old launcher' && exists(`${native}/Data/data.bin`), 'Reset must preserve launcher and games');
+    assert(exists(`${drive}/users/steamuser/AppData/Roaming/archon/config.json`), 'Reset must not affect Archon');
+    assert(text(`${backend.prefix}/user.reg`).includes('"keep"'), 'Reset must retain WoW registry state');
+    backend.download = async (_url, filename) => file(filename, 'installer');
+    backend.ensureUmu = async () => [];
+    backend.ensureProton = async () => {};
+    backend.execute = async () => {
+        assert(!exists(battle), 'Reinstall must remove old launcher binaries');
+        file(battle, 'fresh launcher');
+    };
+    await backend.installBattleNet(true);
+    assert(text(battle) === 'fresh launcher' && exists(`${native}/Data/data.bin`), 'Reinstall must preserve game files');
+    backend.download = async () => { throw new Error('download unavailable'); };
+    await rejects(() => backend.installBattleNet(true), 'download unavailable');
+    assert(text(battle) === 'fresh launcher', 'Failed download must not destroy the existing launcher');
+
+    const moved = await backend.moveWowInstall(`${native}/_retail_`);
+    assert(GLib.file_test(native, GLib.FileTest.IS_SYMLINK), 'Move must leave a symlink at the old path');
+    assert(text(`${moved.destination}/Data/data.bin`) === 'shared game data', 'Move must include shared game data');
+    assert(backend.clientExe('wow') === `${moved.destination}/_retail_/Wow.exe`, 'Move must update client selection');
+    assert(new Launcher().clientExe('forever') === `${moved.destination}/_forever_/Wow.exe`, 'Both moved clients must persist');
+    assert(exists(`${home}/.local/share/applications/${APP_ID}.wow.desktop`), 'Move must refresh direct shortcuts');
+    await rejects(() => backend.planWowMove(faugus), 'Destination already exists');
+    assert(exists(`${faugus}/Data/data.bin`), 'Destination collision must preserve the source');
+    await rejects(() => backend.validateWowRoot(home), 'Refusing');
+    await rejects(() => backend.validateWowRoot(backend.prefix), 'Refusing');
+
+    let statCalls = 0;
+    backend.run = async argv => argv[0] === 'stat' ? String(++statCalls) : realRun(argv);
+    const copied = await backend.moveWowInstall(umu, 'forever');
+    assert(GLib.file_test(umu, GLib.FileTest.IS_SYMLINK), 'Cross-filesystem moves must leave the old-path symlink');
+    assert(text(`${copied.destination}/Data/data.bin`) === 'shared game data', 'Cross-filesystem copy must retain Data');
+    backend.run = realRun;
+    await rejects(() => backend.deleteWowFiles('forever', '/wrong-confirmation'), 'Confirm its location again');
+    await backend.deleteWowFiles('forever', copied.destination);
+    assert(!exists(copied.destination) && exists(`${moved.destination}/Data/data.bin`), 'Delete must target only the confirmed install');
+    assert(!exists(`${home}/.local/share/applications/${APP_ID}.forever.desktop`), 'Delete must remove stale shortcuts');
+
+    const failingSource = install(`${temporary}/copy-failure`, ['_forever_']);
+    statCalls = 0;
+    backend.run = async argv => {
+        if (argv[0] === 'stat')
+            return String(++statCalls);
+        if (argv[0] === 'cp')
+            throw new Error('simulated copy failure');
+        return realRun(argv);
+    };
+    await rejects(() => backend.moveWowInstall(failingSource, 'forever'), 'simulated copy failure');
+    assert(exists(`${failingSource}/Data/data.bin`), 'Failed migration must retain the original install');
+    assert(!exists(`${ROOT}/games/World of Warcraft Forever`), 'Failed copy must not publish an install');
+    backend.run = realRun;
+    backend.recreateShortcuts();
+    assert(exists(`${home}/.local/share/applications/${APP_ID}.desktop`), 'Recreation must restore the main launcher entry');
+    assert(exists(`${home}/.local/share/icons/hicolor/scalable/apps/${APP_ID}.svg`), 'Recreation must restore actual artwork');
+    const deleteRoot = await backend.wowInstallRoot('wow');
+    await backend.deleteWowFiles('wow', deleteRoot);
+    assert(!exists(moved.destination) && exists(backup), 'Deleting games must preserve settings backups');
+    assert(!exists(`${home}/.local/share/applications/${APP_ID}.wow.desktop`), 'Deleting games must remove their shortcuts');
+    assert(readJson(`${backup}/manifest.json`).kind === 'wow', 'Backups must remain restorable after deleting games');
+    const rollbackSource = install(`${temporary}/rollback-source`, ['_retail_']);
+    const setClients = backend.setClients.bind(backend);
+    backend.setClients = () => { throw new Error('simulated registration failure'); };
+    await rejects(() => backend.moveWowInstall(rollbackSource), 'simulated registration failure');
+    assert(text(`${rollbackSource}/Data/data.bin`) === 'shared game data' &&
+        !GLib.file_test(rollbackSource, GLib.FileTest.IS_SYMLINK), 'Failed registration must roll back the original directory');
+    assert(!exists(`${ROOT}/games/World of Warcraft`), 'Failed registration must not leave a published install');
+    backend.setClients = setClients;
+    print('Maintenance and migration tests passed.');
+}).catch(error => {
+    failure = true;
+    logError(error);
+}).finally(() => {
+    const cleanup = Gio.Subprocess.new(['rm', '-rf', '--', temporary], Gio.SubprocessFlags.NONE);
+    cleanup.wait_check(null);
+});
+if (failure)
+    imports.system.exit(1);

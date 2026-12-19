@@ -1,0 +1,813 @@
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+
+export const APP_ID = 'io.github.Slackwise.LinuxWoWLauncher';
+export const ROOT = GLib.build_filenamev([GLib.get_user_data_dir(), 'linux-wow-launcher']);
+const CONFIG = GLib.build_filenamev([GLib.get_user_config_dir(), 'linux-wow-launcher', 'settings.json']);
+const path = (...parts) => GLib.build_filenamev(parts);
+export const exists = filename => GLib.file_test(filename, GLib.FileTest.EXISTS);
+const directory = filename => GLib.file_test(filename, GLib.FileTest.IS_DIR);
+
+export function readJson(filename, fallback = {}) {
+    if (!exists(filename))
+        return fallback;
+    const [, bytes] = GLib.file_get_contents(filename);
+    return JSON.parse(new TextDecoder().decode(bytes));
+}
+
+export function writeJson(filename, value) {
+    GLib.mkdir_with_parents(GLib.path_get_dirname(filename), 0o700);
+    GLib.file_set_contents(filename, JSON.stringify(value, null, 2) + '\n');
+}
+
+export function desktopQuote(value) {
+    if (/[\r\n\0]/.test(value))
+        throw new Error('Desktop commands cannot contain newlines or NUL.');
+    return `"${value.replace(/\\/g, '\\\\\\\\').replace(/(["`$])/g, '\\\\$1').replace(/%/g, '%%')}"`;
+}
+
+export function installLauncherDesktop(bin) {
+    const applications = path(GLib.get_user_data_dir(), 'applications');
+    const icons = path(GLib.get_user_data_dir(), 'icons', 'hicolor', 'scalable', 'apps');
+    GLib.mkdir_with_parents(applications, 0o755);
+    GLib.mkdir_with_parents(icons, 0o755);
+    const icon = Gio.File.new_for_uri(import.meta.url).get_parent().get_parent()
+        .get_child('data').get_child(`${APP_ID}.svg`);
+    icon.copy(Gio.File.new_for_path(path(icons, `${APP_ID}.svg`)), Gio.FileCopyFlags.OVERWRITE, null, null);
+    GLib.file_set_contents(path(applications, `${APP_ID}.desktop`),
+        `[Desktop Entry]\nType=Application\nName=Linux WoW Launcher\nComment=Battle.net, World of Warcraft and Archon with Proton-CachyOS\nExec=/usr/bin/env ${desktopQuote(bin)}\nIcon=${APP_ID}\nTerminal=false\nCategories=Game;\nStartupNotify=true\n`);
+}
+
+export function selectAsset(release, kind) {
+    const patterns = {
+        proton: /-slr-x86_64\.tar\.(xz|gz|zst)$/,
+        umu: /-zipapp\.tar$/,
+        archon: /\.exe$/,
+    };
+    const matches = release.assets?.filter(asset => patterns[kind]?.test(asset.name)) ?? [];
+    if (matches.length !== 1)
+        throw new Error(`Expected one ${kind} asset in ${release.tag_name}; found ${matches.length}.`);
+    const asset = matches[0];
+    if (asset.name.includes('/') || /[\r\n\0]/.test(asset.name))
+        throw new Error('Invalid release asset filename.');
+    if (!asset.browser_download_url.startsWith('https://github.com/'))
+        throw new Error('Unexpected release download host.');
+    if (!/^sha256:[a-f0-9]{64}$/.test(asset.digest ?? ''))
+        throw new Error(`No SHA-256 digest published for ${asset.name}.`);
+    return asset;
+}
+
+export function stripBattleNetRegistry(contents) {
+    return contents.split(/(?=^\[)/m).filter(block => {
+        const header = block.match(/^\[([^\]]+)\]/);
+        if (!header)
+            return true;
+        const key = header[1].replace(/\\\\/g, '\\');
+        return !/^Software\\(?:WOW6432Node\\)?(?:Blizzard Entertainment\\)?Battle\.net(?:\\|$)/i.test(key) &&
+            !/^Software\\(?:WOW6432Node\\)?Microsoft\\Windows\\CurrentVersion\\Uninstall\\Battle\.net(?:\\|$)/i.test(key);
+    }).join('');
+}
+
+export function startProcess(argv, {cwd, env = {}} = {}) {
+    const launcher = new Gio.SubprocessLauncher({
+        flags: Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE,
+    });
+    if (cwd)
+        launcher.set_cwd(cwd);
+    for (const [key, value] of Object.entries(env))
+        launcher.setenv(key, value, true);
+    return launcher.spawnv(argv);
+}
+
+export function finishProcess(process) {
+    return new Promise((resolve, reject) => {
+        process.communicate_utf8_async(null, null, (source, result) => {
+            try {
+                const [, output] = source.communicate_utf8_finish(result);
+                if (!source.get_successful())
+                    throw new Error(`Command failed: ${output.trim() || 'no diagnostic output'}`);
+                resolve(output);
+            } catch (error) {
+                reject(error);
+            }
+        });
+    });
+}
+
+export class Launcher {
+    constructor(report = () => {}, confirmPackages = async () => false) {
+        this.report = report;
+        this.confirmPackages = confirmPackages;
+        this.findProgram = name => GLib.find_program_in_path(name);
+        this.settings = readJson(CONFIG);
+        this.proton = readJson(path(ROOT, 'proton.json'));
+        this.prefix = path(ROOT, 'prefix');
+        this.bin = path(GLib.get_home_dir(), '.local', 'bin', 'linux-wow-launcher');
+        GLib.mkdir_with_parents(ROOT, 0o700);
+    }
+
+    async run(argv, options) {
+        return finishProcess(startProcess(argv, options));
+    }
+
+    async ensureDependency(kind) {
+        if (!['python', '7zip'].includes(kind))
+            throw new Error(`Unknown dependency: ${kind}`);
+        const programs = kind === 'python' ? ['python3'] : ['7zz', '7z'];
+        const available = () => programs.map(name => this.findProgram(name)).find(Boolean);
+        if (available())
+            return available();
+        const manager = ['apt-get', 'pacman', 'dnf'].find(name => this.findProgram(name));
+        const packageName = kind === 'python' ? (manager === 'pacman' ? 'python' : 'python3') : '7zip';
+        if (!manager)
+            throw new Error(`Install ${packageName} using your distro's package manager, then retry.`);
+        if (!await this.confirmPackages(packageName))
+            throw new Error(`Installation cancelled. ${packageName} is required for this feature.`);
+        const pkexec = this.findProgram('pkexec');
+        const sudo = this.findProgram('sudo');
+        const authorize = pkexec ? [pkexec] :
+            sudo && GLib.getenv('SUDO_ASKPASS') ? [sudo, '-A'] : null;
+        if (!authorize)
+            throw new Error(`Graphical authorization is unavailable. Install ${packageName} using your package manager, then retry.`);
+        this.report(`Installing missing system dependency: ${packageName}. Authorize in the system prompt.`);
+        const executable = this.findProgram(manager);
+        if (manager === 'apt-get')
+            await this.run([...authorize, executable, 'update']);
+        const argumentsByManager = {
+            'apt-get': ['install', '-y', '--no-install-recommends'],
+            pacman: ['-S', '--needed', '--noconfirm'],
+            dnf: ['install', '-y'],
+        };
+        await this.run([...authorize, executable, ...argumentsByManager[manager], packageName]);
+        const installed = available();
+        if (!installed)
+            throw new Error(`Package installation completed but ${programs.join(' / ')} is still missing.`);
+        return installed;
+    }
+
+    async release(repo) {
+        const output = await this.run([
+            'curl', '--fail', '--silent', '--show-error', '--location',
+            '--proto', '=https', '--proto-redir', '=https', '--retry', '3',
+            '--connect-timeout', '30', '--max-time', '120',
+            '-H', 'Accept: application/vnd.github+json',
+            `https://api.github.com/repos/${repo}/releases/latest`,
+        ]);
+        return JSON.parse(output);
+    }
+
+    async download(url, filename) {
+        this.report(`Downloading ${GLib.path_get_basename(filename)}...`);
+        await this.run([
+            'curl', '--fail', '--silent', '--show-error', '--location',
+            '--proto', '=https', '--proto-redir', '=https', '--retry', '3',
+            '--connect-timeout', '30', '--output', filename, url,
+        ]);
+    }
+
+    async downloadAsset(asset, filename) {
+        await this.download(asset.browser_download_url, filename);
+        const actual = (await this.run(['sha256sum', filename])).split(/\s/)[0];
+        if (`sha256:${actual}` !== asset.digest)
+            throw new Error(`Checksum mismatch for ${asset.name}.`);
+    }
+
+    async temporary(operation) {
+        const temp = GLib.dir_make_tmp('linux-wow-launcher-XXXXXX');
+        try {
+            return await operation(temp);
+        } finally {
+            await this.run(['rm', '-rf', '--', temp]);
+        }
+    }
+
+    async extractTar(archive, destination) {
+        const listing = await this.run(['tar', '-tf', archive]);
+        const names = listing.trim().split('\n');
+        if (names.some(name => name.startsWith('/') || name.split('/').includes('..')))
+            throw new Error('Unsafe paths in release archive.');
+        GLib.mkdir_with_parents(destination, 0o700);
+        await this.run(['tar', '-xf', archive, '-C', destination, '--no-same-owner']);
+    }
+
+    async ensureProton(update = false) {
+        if (this.proton.directory && exists(path(this.proton.directory, 'proton')) && !update)
+            return;
+        if ((await this.run(['uname', '-m'])).trim() !== 'x86_64')
+            throw new Error('This launcher currently supports x86_64 Linux only.');
+        this.report('Checking latest Proton-CachyOS release...');
+        const release = await this.release('CachyOS/proton-cachyos');
+        const asset = selectAsset(release, 'proton');
+        if (this.proton.version === release.tag_name && this.proton.directory &&
+            exists(path(this.proton.directory, 'proton')))
+            return;
+        await this.temporary(async temp => {
+            const archive = path(temp, asset.name);
+            await this.downloadAsset(asset, archive);
+            const staging = path(ROOT, 'proton', `.staging-${GLib.uuid_string_random()}`);
+            try {
+                await this.extractTar(archive, staging);
+                const entries = this.children(staging).filter(name => exists(path(staging, name, 'proton')));
+                if (entries.length !== 1)
+                    throw new Error('The Proton archive does not contain one compatibility tool.');
+                const destination = path(ROOT, 'proton', GLib.uuid_string_random());
+                Gio.File.new_for_path(staging).move(Gio.File.new_for_path(destination), Gio.FileCopyFlags.NONE, null, null);
+                const selected = {version: release.tag_name, directory: path(destination, entries[0])};
+                writeJson(path(ROOT, 'proton.json'), selected);
+                this.proton = selected;
+            } finally {
+                if (exists(staging))
+                    await this.run(['rm', '-rf', '--', staging]);
+            }
+        });
+    }
+
+    children(folder) {
+        if (!directory(folder))
+            return [];
+        const enumerator = Gio.File.new_for_path(folder).enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+        const names = [];
+        try {
+            let info;
+            while ((info = enumerator.next_file(null)))
+                names.push(info.get_name());
+        } finally {
+            enumerator.close(null);
+        }
+        return names.sort();
+    }
+
+    async ensureUmu() {
+        const installed = this.findProgram('umu-run');
+        if (installed)
+            return [installed];
+        await this.ensureDependency('python');
+        const local = path(ROOT, 'umu', 'umu-run');
+        if (!exists(local)) {
+            this.report('Downloading portable UMU (Steam is not required)...');
+            const asset = selectAsset(await this.release('Open-Wine-Components/umu-launcher'), 'umu');
+            await this.temporary(async temp => {
+                const archive = path(temp, asset.name);
+                await this.downloadAsset(asset, archive);
+                const staging = path(ROOT, `.umu-staging-${GLib.uuid_string_random()}`);
+                try {
+                    await this.extractTar(archive, staging);
+                    if (!exists(path(staging, 'umu', 'umu-run')))
+                        throw new Error('Portable UMU entry point is missing.');
+                    Gio.File.new_for_path(path(staging, 'umu')).move(
+                        Gio.File.new_for_path(path(ROOT, 'umu')), Gio.FileCopyFlags.NONE, null, null);
+                } finally {
+                    if (exists(staging))
+                        await this.run(['rm', '-rf', '--', staging]);
+                }
+            });
+        }
+        return ['python3', local];
+    }
+
+    battleNetExe() {
+        const folder = path(this.prefix, 'drive_c', 'Program Files (x86)', 'Battle.net');
+        const direct = path(folder, 'Battle.net Launcher.exe');
+        if (exists(direct))
+            return direct;
+        for (const child of this.children(folder).reverse()) {
+            const executable = path(folder, child, 'Battle.net.exe');
+            if (exists(executable))
+                return executable;
+        }
+        return null;
+    }
+
+    archonExe() {
+        const folder = path(this.prefix, 'drive_c', 'Program Files (x86)', 'archon');
+        return this.children(folder).map(name => path(folder, name))
+            .find(filename => /^archon.*\.exe$/i.test(GLib.path_get_basename(filename))) ?? null;
+    }
+
+    clientExe(kind) {
+        if (this.settings[kind] && exists(this.settings[kind]))
+            return this.settings[kind];
+        const edition = kind === 'wow' ? '_retail_' : '_forever_';
+        const folder = path(this.prefix, 'drive_c', 'Program Files (x86)', 'World of Warcraft', edition);
+        return this.findWowExe(folder);
+    }
+
+    findWowExe(folder) {
+        const name = this.children(folder).find(entry => /^(wow|wowclassic|wow-64)\.exe$/i.test(entry));
+        return name ? path(folder, name) : null;
+    }
+
+    async prepareLaunch(executable, args = []) {
+        if (!executable || !exists(executable))
+            throw new Error('Executable not found. Install the application or select its Windows .exe first.');
+        const umu = await this.ensureUmu();
+        await this.ensureProton();
+        GLib.mkdir_with_parents(this.prefix, 0o700);
+        return {
+            argv: [...umu, executable, ...args],
+            options: {
+                cwd: GLib.path_get_dirname(executable),
+                env: {WINEPREFIX: this.prefix, PROTONPATH: this.proton.directory, GAMEID: 'umu-default', STORE: 'none'},
+            },
+        };
+    }
+
+    async execute(executable, args = []) {
+        const {argv, options} = await this.prepareLaunch(executable, args);
+        return this.run(argv, options);
+    }
+
+    async installBattleNet(reinstall = false) {
+        if (this.battleNetExe() && !reinstall) {
+            this.shortcuts();
+            this.report('Battle.net is already installed.');
+            return;
+        }
+        await this.temporary(async temp => {
+            const installer = path(temp, 'Battle.net-Setup.exe');
+            await this.download('https://downloader.battle.net/download/getInstaller?os=win&installer=Battle.net-Setup.exe', installer);
+            if (reinstall) {
+                await this.ensureUmu();
+                await this.ensureProton();
+                await this.resetBattleNet();
+                const client = path(this.prefix, 'drive_c', 'Program Files (x86)', 'Battle.net');
+                await this.run(['rm', '-rf', '--', client]);
+            }
+            this.report('Complete the Battle.net installer, then close Battle.net to finish setup.');
+            await this.execute(installer);
+            if (!this.battleNetExe())
+                throw new Error('Battle.net setup exited without installing the launcher.');
+        });
+        this.shortcuts();
+        this.report('Battle.net installed. Use Battle.net to install World of Warcraft.');
+    }
+
+    async resetBattleNet() {
+        const drive = path(this.prefix, 'drive_c');
+        const folders = [
+            path(drive, 'ProgramData', 'Battle.net'),
+            path(drive, 'ProgramData', 'Blizzard Entertainment'),
+        ];
+        const client = path(drive, 'Program Files (x86)', 'Battle.net');
+        for (const name of ['Battle.net.config', 'Cache', 'GPUCache', 'Logs', 'BrowserCaches'])
+            folders.push(path(client, name));
+        for (const user of this.children(path(drive, 'users'))) {
+            for (const area of ['Local', 'LocalLow', 'Roaming']) {
+                for (const name of ['Battle.net', 'Blizzard Entertainment'])
+                    folders.push(path(drive, 'users', user, 'AppData', area, name));
+            }
+        }
+        // Edit only Battle.net sections, never the entire shared-prefix registry.
+        for (const name of ['user.reg', 'system.reg', 'userdef.reg']) {
+            const filename = path(this.prefix, name);
+            if (!exists(filename))
+                continue;
+            if (GLib.file_test(filename, GLib.FileTest.IS_SYMLINK))
+                throw new Error(`Refusing to reset a symlinked registry file: ${filename}`);
+            const [, bytes] = GLib.file_get_contents(filename);
+            const original = new TextDecoder().decode(bytes);
+            const reset = stripBattleNetRegistry(original);
+            if (reset !== original)
+                GLib.file_set_contents(filename, reset);
+        }
+        const prefix = await this.realPath(this.prefix);
+        for (const folder of folders) {
+            if (exists(folder) && !GLib.file_test(folder, GLib.FileTest.IS_SYMLINK)) {
+                const target = await this.realPath(folder);
+                if (!target.startsWith(`${prefix}/`))
+                    throw new Error(`Refusing to reset state outside the managed prefix: ${folder}`);
+            }
+            await this.run(['rm', '-rf', '--', folder]);
+        }
+        this.report('Battle.net configuration, login state and caches reset in the managed prefix. Game files are unchanged.');
+    }
+
+    describeWowInstall(root, label = 'Selected folder', rootKind = 'wow') {
+        if (!['wow', 'forever'].includes(rootKind))
+            throw new Error('Unknown WoW edition.');
+        if (/^_(retail|forever)_$/i.test(GLib.path_get_basename(root)))
+            root = GLib.path_get_dirname(root);
+        const clients = {};
+        for (const [kind, edition] of [['wow', '_retail_'], ['forever', '_forever_']]) {
+            const executable = this.findWowExe(path(root, edition));
+            if (executable)
+                clients[kind] = executable;
+        }
+        if (!Object.keys(clients).length) {
+            const executable = this.findWowExe(root);
+            if (executable)
+                clients[rootKind] = executable;
+        }
+        if (!Object.keys(clients).length)
+            throw new Error(`No WoW client found in ${root}. Select the install root containing _retail_, _forever_, or a WoW executable.`);
+        return {root, label, clients};
+    }
+
+    async realPath(filename) {
+        if (/[\r\n\0]/.test(filename))
+            throw new Error('Install paths cannot contain newlines or NUL.');
+        return (await this.run(['realpath', '-e', '--', filename])).trim();
+    }
+
+    async validateWowRoot(folder) {
+        const root = await this.realPath(folder);
+        const owned = await this.realPath(ROOT);
+        const home = await this.realPath(GLib.get_home_dir());
+        const protectedNames = ['drive_c', 'pfx', 'program files', 'program files (x86)', 'games', 'faugus', 'compatdata', 'steamapps'];
+        if (['/', '/tmp', '/var', '/opt', '/usr', '/mnt', '/media'].includes(root) ||
+            home === root || home.startsWith(`${root}/`) || owned === root || owned.startsWith(`${root}/`) ||
+            (root.startsWith(`${owned}/`) && !root.startsWith(`${owned}/games/`) && !root.startsWith(`${owned}/prefix/`)) ||
+            root === this.prefix || protectedNames.includes(GLib.path_get_basename(root).toLowerCase()) ||
+            exists(path(root, 'drive_c')) || exists(path(root, 'pfx')))
+            throw new Error(`Refusing to modify a parent directory or Wine prefix: ${root}`);
+        return root;
+    }
+
+    async discoverWowInstalls() {
+        const home = GLib.get_home_dir();
+        const steamRoots = new Set([
+            path(home, '.local', 'share', 'Steam'), path(home, '.steam', 'steam'),
+            path(home, 'snap', 'steam', 'common', '.local', 'share', 'Steam'),
+            path(home, '.var', 'app', 'com.valvesoftware.Steam', '.local', 'share', 'Steam'),
+        ]);
+        for (const root of [...steamRoots]) {
+            for (const vdf of [path(root, 'steamapps', 'libraryfolders.vdf'), path(root, 'config', 'libraryfolders.vdf')]) {
+                if (!exists(vdf))
+                    continue;
+                const [, bytes] = GLib.file_get_contents(vdf);
+                const text = new TextDecoder().decode(bytes);
+                for (const match of text.matchAll(/"(?:path|\d+)"\s+"((?:\\.|[^"\\])*)"/g)) {
+                    const library = match[1].replace(/\\([\\"])/g, '$1');
+                    if (GLib.path_is_absolute(library))
+                        steamRoots.add(library);
+                }
+            }
+        }
+        const candidates = [];
+        const inspect = (root, label) => {
+            if (!directory(root))
+                return;
+            if (this.findWowExe(root) || this.findWowExe(path(root, '_retail_')) || this.findWowExe(path(root, '_forever_')))
+                candidates.push(this.describeWowInstall(root, label));
+        };
+        const inspectPrefix = (prefix, label) => {
+            for (const location of ['Program Files (x86)', 'Program Files', 'Games', '']) {
+                const parent = path(prefix, 'drive_c', location);
+                for (const name of this.children(parent)) {
+                    if (/^world of warcraft$/i.test(name))
+                        inspect(path(parent, name), label);
+                }
+            }
+        };
+        for (const root of steamRoots) {
+            const compatdata = path(root, 'steamapps', 'compatdata');
+            for (const id of this.children(compatdata))
+                inspectPrefix(path(compatdata, id, 'pfx'), `Steam / Proton (${id})`);
+            inspect(path(root, 'steamapps', 'common', 'World of Warcraft'), 'Steam library');
+        }
+        for (const [base, label] of [
+            [path(home, 'Faugus'), 'Faugus'],
+            [path(home, 'Games'), 'UMU / Games'],
+            [path(home, 'Games', 'umu'), 'UMU'],
+            [path(home, '.local', 'share', 'umu'), 'UMU'],
+        ]) {
+            inspectPrefix(base, label);
+            for (const child of this.children(base)) {
+                inspectPrefix(path(base, child), label);
+                inspectPrefix(path(base, child, 'pfx'), label);
+                inspect(path(base, child), label);
+            }
+        }
+        for (const kind of ['wow', 'forever']) {
+            const executable = this.clientExe(kind);
+            if (executable) {
+                const folder = await this.realPath(GLib.path_get_dirname(executable));
+                inspect(/^_(retail|forever)_$/i.test(GLib.path_get_basename(folder)) ? GLib.path_get_dirname(folder) : folder, 'Current selection');
+            }
+        }
+        const unique = new Map();
+        for (const candidate of candidates) {
+            const root = await this.realPath(candidate.root);
+            if (!unique.has(root))
+                unique.set(root, this.describeWowInstall(root, candidate.label));
+        }
+        return [...unique.values()];
+    }
+
+    async planWowMove(folder, rootKind = 'wow') {
+        const described = this.describeWowInstall(folder, 'Selected install', rootKind);
+        const source = await this.validateWowRoot(described.root);
+        const install = this.describeWowInstall(source, 'Selected install', rootKind);
+        for (const executable of Object.values(install.clients)) {
+            const clientFolder = await this.realPath(GLib.path_get_dirname(executable));
+            if (clientFolder !== source && !clientFolder.startsWith(`${source}/`))
+                throw new Error('This folder contains external client symlinks. Select the actual game folder instead.');
+        }
+        const games = path(ROOT, 'games');
+        if (GLib.file_test(games, GLib.FileTest.IS_SYMLINK))
+            throw new Error('The managed games directory must not be a symlink.');
+        const destination = path(games, install.clients.wow ? 'World of Warcraft' : 'World of Warcraft Forever');
+        if (exists(destination) || GLib.file_test(destination, GLib.FileTest.IS_SYMLINK))
+            throw new Error(`Destination already exists; installs are never merged or overwritten: ${destination}`);
+        if (destination.startsWith(`${source}/`) || source.startsWith(`${games}/`))
+            throw new Error('The install is already in managed storage or contains the destination.');
+        return {...install, source, destination, rootKind};
+    }
+
+    async moveWowInstall(folder, rootKind = 'wow') {
+        const plan = await this.planWowMove(folder, rootKind);
+        GLib.mkdir_with_parents(GLib.path_get_dirname(plan.destination), 0o700);
+        const staging = `${plan.destination}.staging-${GLib.uuid_string_random()}`;
+        const sourceDevice = (await this.run(['stat', '-c', '%d', '--', plan.source])).trim();
+        const destinationDevice = (await this.run(['stat', '-c', '%d', '--', GLib.path_get_dirname(plan.destination)])).trim();
+        const sameDevice = sourceDevice === destinationDevice;
+        this.report(`Moving ${plan.source} to ${plan.destination}. Large installs may take time.`);
+        if (sameDevice) {
+            await this.run(['mv', '-T', '--no-clobber', '--', plan.source, plan.destination]);
+            if (exists(plan.source))
+                throw new Error('The destination appeared during the move; no files were overwritten.');
+        } else {
+            try {
+                await this.run(['cp', '-a', '--reflink=auto', '--', plan.source, staging]);
+                this.describeWowInstall(staging, 'Copied install', rootKind);
+                await this.run(['mv', '-T', '--no-clobber', '--', staging, plan.destination]);
+                if (exists(staging))
+                    throw new Error('The destination appeared during the copy; the source is unchanged.');
+            } finally {
+                if (exists(staging))
+                    await this.run(['rm', '-rf', '--', staging]);
+            }
+        }
+        const previous = {...this.settings};
+        try {
+            this.setClients(this.describeWowInstall(plan.destination, 'Moved install', rootKind).clients);
+        } catch (error) {
+            this.settings = previous;
+            writeJson(CONFIG, previous);
+            if (sameDevice)
+                await this.run(['mv', '-T', '--no-clobber', '--', plan.destination, plan.source]);
+            else
+                await this.run(['rm', '-rf', '--', plan.destination]);
+            throw error;
+        }
+        if (!sameDevice)
+            await this.run(['rm', '-rf', '--', plan.source]);
+        Gio.File.new_for_path(plan.source).make_symbolic_link(plan.destination, null);
+        this.shortcuts();
+        this.report(`WoW moved to ${plan.destination}. A symlink remains at ${plan.source}. In Battle.net, use Locate Game if it asks for the install location.`);
+        return plan;
+    }
+
+    async wowInstallRoot(kind) {
+        const executable = this.clientExe(kind);
+        if (!executable)
+            throw new Error('Select or install this WoW client first.');
+        const clientFolder = await this.realPath(GLib.path_get_dirname(executable));
+        const folder = /^_(retail|forever)_$/i.test(GLib.path_get_basename(clientFolder)) ?
+            GLib.path_get_dirname(clientFolder) : clientFolder;
+        const root = await this.validateWowRoot(folder);
+        this.describeWowInstall(root);
+        return root;
+    }
+
+    async deleteWowFiles(kind, confirmedRoot) {
+        const root = await this.wowInstallRoot(kind);
+        if (confirmedRoot !== root)
+            throw new Error('The selected install changed. Confirm its location again before deleting.');
+        await this.run(['rm', '-rf', '--', root]);
+        for (const selected of ['wow', 'forever']) {
+            const selectedExe = this.settings[selected];
+            if (selectedExe && !exists(selectedExe))
+                delete this.settings[selected];
+        }
+        writeJson(CONFIG, this.settings);
+        this.shortcuts();
+        this.report(`Deleted all game files in ${root}. Settings backups outside the install are preserved.`);
+    }
+
+    async backupWowSettings(kind) {
+        const executable = this.clientExe(kind);
+        if (!executable)
+            throw new Error('Select or install this WoW client first.');
+        const folder = await this.realPath(GLib.path_get_dirname(executable));
+        const folders = ['WTF', 'Interface'].filter(name => directory(path(folder, name)));
+        if (!folders.length)
+            throw new Error('No WTF or Interface settings folders exist for this client.');
+        const backup = path(ROOT, 'backups', `wow-${kind}-${GLib.uuid_string_random()}`);
+        GLib.mkdir_with_parents(backup, 0o700);
+        for (const name of folders) {
+            if (GLib.file_test(path(folder, name), GLib.FileTest.IS_SYMLINK))
+                throw new Error(`Resolve the ${name} folder symlink before backing up settings.`);
+            await this.run(['cp', '-a', '--', path(folder, name), path(backup, name)]);
+        }
+        writeJson(path(backup, 'manifest.json'), {kind, source: folder, createdAt: new Date().toISOString(), folders});
+        this.report(`WoW settings and addons backed up to ${backup}.`);
+        return backup;
+    }
+
+    settingsBackups(kind) {
+        return this.children(path(ROOT, 'backups')).map(name => {
+            const folder = path(ROOT, 'backups', name);
+            return {...readJson(path(folder, 'manifest.json')), folder};
+        }).filter(backup => backup.kind === kind && Array.isArray(backup.folders) && typeof backup.createdAt === 'string')
+            .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    }
+
+    async restoreWowSettings(kind, backup) {
+        if (!this.settingsBackups(kind).some(entry => entry.folder === backup))
+            throw new Error('Select a settings backup belonging to this client.');
+        const manifest = readJson(path(backup, 'manifest.json'));
+        if (!manifest.folders.length || manifest.folders.some(name => !['WTF', 'Interface'].includes(name)))
+            throw new Error('Invalid settings backup manifest.');
+        const executable = this.clientExe(kind);
+        if (!executable)
+            throw new Error('Select or install this WoW client first.');
+        const folder = await this.realPath(GLib.path_get_dirname(executable));
+        if (['WTF', 'Interface'].some(name => directory(path(folder, name))))
+            await this.backupWowSettings(kind);
+        const staging = path(folder, `.lwl-restore-${GLib.uuid_string_random()}`);
+        GLib.mkdir_with_parents(path(staging, 'previous'), 0o700);
+        const replaced = [];
+        const saved = [];
+        let cleanup = false;
+        try {
+            for (const name of manifest.folders) {
+                if (!directory(path(backup, name)) || GLib.file_test(path(backup, name), GLib.FileTest.IS_SYMLINK))
+                    throw new Error(`Settings backup is missing a real ${name} folder.`);
+                await this.run(['cp', '-a', '--', path(backup, name), path(staging, name)]);
+            }
+            for (const name of manifest.folders) {
+                if (exists(path(folder, name))) {
+                    await this.run(['mv', '-T', '--', path(folder, name), path(staging, 'previous', name)]);
+                    saved.push(name);
+                }
+                await this.run(['mv', '-T', '--', path(staging, name), path(folder, name)]);
+                replaced.push(name);
+            }
+            cleanup = true;
+        } catch (error) {
+            try {
+                for (const name of replaced)
+                    await this.run(['rm', '-rf', '--', path(folder, name)]);
+                for (const name of saved)
+                    await this.run(['mv', '-T', '--', path(staging, 'previous', name), path(folder, name)]);
+                cleanup = true;
+            } catch (rollbackError) {
+                throw new Error(`${error.message}; rollback failed: ${rollbackError.message}. Recover original settings from ${staging}.`);
+            }
+            throw error;
+        } finally {
+            if (cleanup)
+                await this.run(['rm', '-rf', '--', staging]);
+        }
+        this.report('WoW settings restored. Previous settings were backed up before replacement.');
+    }
+
+    async installArchon() {
+        const sevenZip = await this.ensureDependency('7zip');
+        await this.ensureUmu();
+        await this.ensureProton();
+        const release = await this.release('RPGLogs/Uploaders-archon');
+        const asset = selectAsset(release, 'archon');
+        const destination = path(this.prefix, 'drive_c', 'Program Files (x86)', 'archon');
+        const versionFile = path(ROOT, 'archon.json');
+        if (readJson(versionFile).version !== release.tag_name || !this.archonExe()) {
+            await this.temporary(async temp => {
+                const installer = path(temp, asset.name);
+                await this.downloadAsset(asset, installer);
+                await this.run([sevenZip, 'x', installer, `-o${path(temp, 'outer')}`, '-y']);
+                const inner = path(temp, 'outer', '$PLUGINSDIR', 'app-64.7z');
+                if (!exists(inner))
+                    throw new Error('Archon installer layout changed: app-64.7z is missing.');
+                GLib.mkdir_with_parents(GLib.path_get_dirname(destination), 0o700);
+                const staging = `${destination}.staging-${GLib.uuid_string_random()}`;
+                const backup = `${destination}.backup-${GLib.uuid_string_random()}`;
+                try {
+                    await this.run([sevenZip, 'x', inner, `-o${staging}`, '-y']);
+                    if (!this.children(staging).some(name => /^archon.*\.exe$/i.test(name)))
+                        throw new Error('No Archon Windows executable in extracted application.');
+                    if (exists(destination))
+                        Gio.File.new_for_path(destination).move(Gio.File.new_for_path(backup), Gio.FileCopyFlags.NONE, null, null);
+                    try {
+                        Gio.File.new_for_path(staging).move(Gio.File.new_for_path(destination), Gio.FileCopyFlags.NONE, null, null);
+                    } catch (error) {
+                        if (exists(backup))
+                            Gio.File.new_for_path(backup).move(Gio.File.new_for_path(destination), Gio.FileCopyFlags.NONE, null, null);
+                        throw error;
+                    }
+                    writeJson(versionFile, {version: release.tag_name});
+                    if (exists(backup))
+                        await this.run(['rm', '-rf', '--', backup]);
+                } finally {
+                    if (exists(staging))
+                        await this.run(['rm', '-rf', '--', staging]);
+                }
+            });
+        }
+        this.configureArchon();
+        this.shortcuts();
+        this.report('Windows Archon installed. WoW folders are exposed at its default C: locations. Existing Archon path overrides must be changed in Archon Settings.');
+    }
+
+    configureArchon() {
+        // Archon discovers these exact C: paths on a fresh profile.
+        const operations = [];
+        for (const kind of ['wow', 'forever']) {
+            const executable = this.clientExe(kind);
+            if (!executable)
+                continue;
+            const target = GLib.path_get_dirname(executable);
+            const link = path(this.prefix, 'drive_c', 'Program Files (x86)', 'World of Warcraft',
+                kind === 'wow' ? '_retail_' : '_forever_');
+            if (target === link)
+                continue;
+            const file = Gio.File.new_for_path(link);
+            let previous = null;
+            if (file.query_exists(null) || GLib.file_test(link, GLib.FileTest.IS_SYMLINK)) {
+                if (!GLib.file_test(link, GLib.FileTest.IS_SYMLINK))
+                    throw new Error(`Will not replace an existing WoW folder: ${link}`);
+                previous = file.query_info('standard::symlink-target', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null).get_symlink_target();
+            }
+            operations.push({file, link, target, previous});
+        }
+        const applied = [];
+        const rollback = () => {
+            for (const operation of [...applied].reverse()) {
+                if (GLib.file_test(operation.link, GLib.FileTest.IS_SYMLINK))
+                    operation.file.delete(null);
+                if (operation.previous !== null)
+                    operation.file.make_symbolic_link(operation.previous, null);
+            }
+        };
+        try {
+            for (const operation of operations) {
+                GLib.mkdir_with_parents(GLib.path_get_dirname(operation.link), 0o700);
+                applied.push(operation);
+                if (operation.previous !== null)
+                    operation.file.delete(null);
+                operation.file.make_symbolic_link(operation.target, null);
+            }
+        } catch (error) {
+            rollback();
+            throw error;
+        }
+        return rollback;
+    }
+
+    setClient(kind, executable) {
+        this.setClients({[kind]: executable});
+    }
+
+    setClients(clients) {
+        for (const [kind, executable] of Object.entries(clients)) {
+            if (!['wow', 'forever'].includes(kind) || !GLib.path_is_absolute(executable) ||
+                !/\.exe$/i.test(executable) || !exists(executable) || directory(executable))
+                throw new Error('Select an existing Windows .exe using an absolute path.');
+        }
+        const previous = {...this.settings};
+        Object.assign(this.settings, clients);
+        let rollback;
+        try {
+            rollback = this.configureArchon();
+            writeJson(CONFIG, this.settings);
+        } catch (error) {
+            this.settings = previous;
+            if (rollback)
+                rollback();
+            throw error;
+        }
+        this.shortcuts();
+    }
+
+    executable(kind) {
+        switch (kind) {
+        case 'battlenet': return this.battleNetExe();
+        case 'archon': return this.archonExe();
+        case 'wow':
+        case 'forever': return this.clientExe(kind);
+        default: throw new Error(`Unknown application: ${kind}`);
+        }
+    }
+
+    recreateShortcuts() {
+        installLauncherDesktop(this.bin);
+        this.shortcuts();
+        this.report('Launcher and installed-client desktop entries and icons recreated.');
+    }
+
+    shortcuts() {
+        const applications = path(GLib.get_user_data_dir(), 'applications');
+        GLib.mkdir_with_parents(applications, 0o755);
+        const labels = {battlenet: 'Battle.net', wow: 'World of Warcraft', forever: 'World of Warcraft Forever', archon: 'Archon'};
+        for (const [kind, label] of Object.entries(labels)) {
+            if (!this.executable(kind)) {
+                const filename = path(applications, `${APP_ID}.${kind}.desktop`);
+                if (exists(filename))
+                    Gio.File.new_for_path(filename).delete(null);
+                continue;
+            }
+            const content = `[Desktop Entry]\nType=Application\nName=${label}\nExec=/usr/bin/env ${desktopQuote(this.bin)} --launch ${kind}\nIcon=${APP_ID}\nTerminal=false\nCategories=Game;\n`;
+            GLib.file_set_contents(path(applications, `${APP_ID}.${kind}.desktop`), content);
+        }
+    }
+}
