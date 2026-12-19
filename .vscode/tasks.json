@@ -1,0 +1,61 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "App: Launch Linux WoW Launcher",
+            "type": "process",
+            "command": "gjs",
+            "args": ["-m", "${workspaceFolder}/src/main.js"],
+            "problemMatcher": []
+        },
+        {
+            "label": "Toasts: Preview Proton update",
+            "type": "process",
+            "command": "gjs",
+            "args": ["-m", "${workspaceFolder}/src/main.js", "--test-update-notifications=proton"],
+            "problemMatcher": []
+        },
+        {
+            "label": "Toasts: Preview Ubuntu updates",
+            "type": "process",
+            "command": "gjs",
+            "args": ["-m", "${workspaceFolder}/src/main.js", "--test-update-notifications=ubuntu"],
+            "problemMatcher": []
+        },
+        {
+            "label": "Toasts: Preview Fedora updates",
+            "type": "process",
+            "command": "gjs",
+            "args": ["-m", "${workspaceFolder}/src/main.js", "--test-update-notifications=fedora"],
+            "problemMatcher": []
+        },
+        {
+            "label": "Toasts: Preview Arch-CachyOS advisory",
+            "type": "process",
+            "command": "gjs",
+            "args": ["-m", "${workspaceFolder}/src/main.js", "--test-update-notifications=arch"],
+            "problemMatcher": []
+        },
+        {
+            "label": "Notices: Preview check failures",
+            "type": "process",
+            "command": "gjs",
+            "args": ["-m", "${workspaceFolder}/src/main.js", "--test-update-notifications=errors"],
+            "problemMatcher": []
+        },
+        {
+            "label": "Notices: Preview up-to-date state",
+            "type": "process",
+            "command": "gjs",
+            "args": ["-m", "${workspaceFolder}/src/main.js", "--test-update-notifications=up-to-date"],
+            "problemMatcher": []
+        },
+        {
+            "label": "Notifications: Run regression tests",
+            "type": "process",
+            "command": "dbus-run-session",
+            "args": ["--", "gjs", "-m", "${workspaceFolder}/tests/notifications.test.js"],
+            "problemMatcher": []
+        }
+    ]
+}

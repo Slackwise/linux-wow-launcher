@@ -2,9 +2,23 @@ import Gtk from 'gi://Gtk?version=4.0';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import {APP_ID, Launcher, startProcess, finishProcess} from './core.js';
+import {DriverUpdates} from './drivers.js';
+import {notificationPreview, publishUpdateNotifications} from './notifications.js';
 
 const args = ARGV;
-const app = new Gtk.Application({application_id: APP_ID, flags: Gio.ApplicationFlags.NON_UNIQUE});
+const smokeTest = args.includes('--smoke-test');
+const previewArgument = args.find(arg => arg.startsWith('--test-update-notifications='));
+const previewScenario = previewArgument?.slice('--test-update-notifications='.length);
+const preview = previewArgument ? notificationPreview(previewScenario) : null;
+if ((args[0] === '--launch' && args.length !== 2) ||
+    (args[0] !== '--launch' && args.some(arg => arg !== '--smoke-test' && arg !== previewArgument))) {
+    printerr('Usage: linux-wow-launcher [--launch battlenet|archon|wow|forever]');
+    imports.system.exit(2);
+}
+const app = new Gtk.Application({
+    application_id: APP_ID,
+    flags: preview || smokeTest ? Gio.ApplicationFlags.NON_UNIQUE : Gio.ApplicationFlags.FLAGS_NONE,
+});
 let launcher;
 let window;
 let status;
@@ -13,6 +27,18 @@ const controls = [];
 const launchControls = [];
 const maintenanceActions = [];
 const running = new Set();
+let drivers;
+let checkingUpdates = false;
+let checkUpdatesAction;
+let protonCheck;
+let driverCheck;
+let protonUpdateButton;
+let driverUpdateButton;
+let protonNotice;
+let driverNotice;
+let protonDetails = 'Proton-CachyOS has not been checked yet.';
+let driverDetails = 'NVIDIA drivers have not been checked yet.';
+const notified = new Map();
 
 function report(message) {
     print(message);
@@ -55,14 +81,158 @@ async function confirmMaintenance(title, detail, label) {
 
 function refresh() {
     for (const [button, kind] of launchControls)
-        button.set_sensitive(!busy && Boolean(launcher.executable(kind)));
+        button.set_sensitive(!preview && !busy && Boolean(launcher.executable(kind)));
     for (const control of controls)
-        control.set_sensitive(!busy);
+        control.set_sensitive(!preview && !busy);
     for (const [action, kind] of maintenanceActions)
-        action.set_enabled(!busy && !running.size && (!kind || Boolean(launcher.executable(kind))));
+        action.set_enabled(!preview && !busy && !running.size && (!kind || Boolean(launcher.executable(kind))));
+    checkUpdatesAction?.set_enabled(!busy && !checkingUpdates);
+    protonUpdateButton?.set_sensitive(!preview && !busy && !running.size && !checkingUpdates && Boolean(protonCheck?.updateAvailable));
+    driverUpdateButton?.set_sensitive(!preview && !busy && !running.size && !checkingUpdates && Boolean(driverCheck?.plan));
+}
+
+function setNotice(notice, text, show, warning = false) {
+    notice.label.set_label(text);
+    notice.bar.set_message_type(warning ? Gtk.MessageType.WARNING : Gtk.MessageType.INFO);
+    notice.bar.set_visible(show);
+    notice.bar.set_revealed(show);
+}
+
+function showProtonCheck(check) {
+    protonCheck = check;
+    protonDetails = `Installed: ${check.installedVersion ?? 'none'}\nLatest: ${check.latestVersion}\n${check.updateAvailable ? 'A user-local install/update is available.' : 'Proton-CachyOS is up to date.'}`;
+    setNotice(protonNotice, `Proton-CachyOS ${check.latestVersion} is available.`, check.updateAvailable);
+    protonUpdateButton.set_label(check.installedVersion ? 'Update' : 'Install');
+    protonUpdateButton.set_visible(check.updateAvailable);
+}
+
+function showDriverCheck(check) {
+    driverCheck = check;
+    driverDetails = check.message;
+    const updates = Boolean(check.updates?.length);
+    const missing = Boolean(check.hardware && (!check.runningVersion || check.advisory));
+    const install = check.plan?.onlyUpgrade === false;
+    const summary = updates ? check.plan ? 'NVIDIA driver updates are available.' : 'NVIDIA updates are available. Update using your distro tools.' :
+        'NVIDIA driver setup needs attention.';
+    setNotice(driverNotice, summary, updates || missing || install, missing && !check.plan);
+    driverUpdateButton.set_label(install ? 'Install' : 'Update');
+    driverUpdateButton.set_visible(Boolean(check.plan) && (updates || install || missing));
+}
+
+function showCheckFailure(kind, error) {
+    const message = error.message ?? String(error);
+    console.error(message);
+    if (kind === 'proton') {
+        protonDetails = `Proton update check failed: ${message}`;
+        protonUpdateButton.set_visible(false);
+        setNotice(protonNotice, 'Proton update check failed. View details.', true, true);
+    } else {
+        driverDetails = `NVIDIA update check failed: ${message}`;
+        driverUpdateButton.set_visible(false);
+        setNotice(driverNotice, 'NVIDIA update check failed. View details.', true, true);
+    }
+}
+
+function showUpdateDetails(kind) {
+    window.present();
+    const dialog = new Gtk.MessageDialog({
+        transient_for: window, modal: true, message_type: Gtk.MessageType.INFO,
+        text: kind === 'proton' ? 'Proton-CachyOS updates' : kind === 'driver' ? 'NVIDIA driver updates' : 'Update check details',
+        secondary_text: kind === 'proton' ? protonDetails : kind === 'driver' ? driverDetails : `${protonDetails}\n\n${driverDetails}`,
+        buttons: Gtk.ButtonsType.CLOSE,
+    });
+    dialog.connect('response', () => dialog.destroy());
+    dialog.present();
+}
+
+function updateNotice(operation, kind) {
+    const bar = new Gtk.InfoBar({show_close_button: true, revealed: false, visible: false});
+    const row = new Gtk.Box({spacing: 8});
+    const label = new Gtk.Label({xalign: 0, wrap: true, hexpand: true});
+    const action = button('Update', operation);
+    const details = new Gtk.Button({label: 'Details'});
+    details.connect('clicked', () => showUpdateDetails(kind));
+    row.append(label);
+    row.append(action);
+    row.append(details);
+    bar.add_child(row);
+    bar.connect('response', () => {
+        bar.set_revealed(false);
+        bar.set_visible(false);
+    });
+    return {bar, label, action};
+}
+
+async function checkUpdates() {
+    if (checkingUpdates)
+        return;
+    checkingUpdates = true;
+    protonCheck = null;
+    driverCheck = null;
+    protonDetails = 'Checking latest Proton-CachyOS release...';
+    driverDetails = 'Checking NVIDIA graphics and distro packages...';
+    setNotice(protonNotice, '', false);
+    setNotice(driverNotice, '', false);
+    app.hold();
+    refresh();
+    try {
+        if (preview) {
+            if (preview.protonError)
+                showCheckFailure('proton', preview.protonError);
+            else
+                showProtonCheck(preview.proton);
+            if (preview.driverError)
+                showCheckFailure('driver', preview.driverError);
+            else
+                showDriverCheck(preview.driver);
+            notified.clear();
+        } else {
+            await Promise.all([
+                launcher.checkProtonUpdate().then(showProtonCheck, error => showCheckFailure('proton', error)),
+                drivers.check().then(showDriverCheck, error => showCheckFailure('driver', error)),
+            ]);
+        }
+        publishUpdateNotifications(app, protonCheck, driverCheck, notified, Boolean(preview));
+    } finally {
+        checkingUpdates = false;
+        refresh();
+        app.release();
+    }
+}
+
+async function updateProton() {
+    if (preview)
+        throw new Error('Notification previews cannot install software.');
+    const check = protonCheck;
+    if (!check?.updateAvailable)
+        throw new Error('Check for Proton updates first.');
+    if (await confirmMaintenance('Install this Proton-CachyOS version?',
+        `Installed: ${check.installedVersion ?? 'none'}\nLatest: ${check.latestVersion}\n\nDownloads stay user-local. Earlier Proton versions and game files are retained.`, 'Install update')) {
+        await launcher.ensureProton(true, check.release);
+        showProtonCheck({...check, installedVersion: launcher.proton.version, updateAvailable: false});
+        publishUpdateNotifications(app, protonCheck, driverCheck, notified);
+        report(`Proton-CachyOS ${launcher.proton.version} is ready.`);
+    }
+}
+
+async function updateDriver() {
+    if (preview)
+        throw new Error('Notification previews cannot update drivers.');
+    const check = driverCheck;
+    if (!check?.plan)
+        throw new Error('Check NVIDIA driver status first.');
+    if (await confirmMaintenance('Update NVIDIA using the distro package manager?',
+        `${check.plan.description}\n\nAdministrator authorization is required. Kernel packages or other dependencies may change. Secure Boot may require driver-key enrollment using distro tools. Restart afterward if required; this app will not restart the system.`, 'Authorize update')) {
+        await drivers.update(check);
+        await checkUpdates();
+    }
 }
 
 async function perform(operation) {
+    if (preview) {
+        report('Notification preview mode: installation and maintenance are disabled.');
+        return;
+    }
     if (busy)
         return;
     busy = true;
@@ -284,6 +454,27 @@ function utilitiesMenu() {
     const shortcuts = new Gio.Menu();
     add(shortcuts, 'recreate-shortcuts', 'Recreate desktop icons', () => launcher.recreateShortcuts());
     menu.append_section('Shortcuts', shortcuts);
+    const updates = new Gio.Menu();
+    checkUpdatesAction = new Gio.SimpleAction({name: 'check-updates'});
+    checkUpdatesAction.connect('activate', () => {
+        checkUpdates().catch(error => {
+            console.error(error.message);
+            report(`Update check failed: ${error.message}`);
+        });
+    });
+    app.add_action(checkUpdatesAction);
+    updates.append('Check Proton and NVIDIA updates', 'app.check-updates');
+    for (const [name, kind, label] of [
+        ['show-update-details', 'all', 'View update details'],
+        ['show-proton-updates', 'proton', null], ['show-driver-updates', 'driver', null],
+    ]) {
+        const action = new Gio.SimpleAction({name});
+        action.connect('activate', () => showUpdateDetails(kind));
+        app.add_action(action);
+        if (label)
+            updates.append(label, `app.${name}`);
+    }
+    menu.append_section('Updates', updates);
     return new Gtk.MenuButton({icon_name: 'view-more-symbolic', tooltip_text: 'Utilities and maintenance', menu_model: menu});
 }
 
@@ -335,6 +526,7 @@ app.connect('activate', () => {
         return;
     }
     launcher = new Launcher(report, confirmPackages);
+    drivers = new DriverUpdates(launcher);
     window = new Gtk.ApplicationWindow({
         application: app, title: 'Linux WoW Launcher', default_width: 620, default_height: 460,
     });
@@ -367,12 +559,15 @@ app.connect('activate', () => {
         row.append(button('Launch', () => launch(kind), kind));
         box.append(row);
     }
-    box.append(button('Check / install latest Proton-CachyOS', async () => {
-        await launcher.ensureProton(true);
-        report(`Proton-CachyOS ${launcher.proton.version} is ready.`);
-    }));
+    protonNotice = updateNotice(updateProton, 'proton');
+    driverNotice = updateNotice(updateDriver, 'driver');
+    protonUpdateButton = protonNotice.action;
+    driverUpdateButton = driverNotice.action;
+    box.append(protonNotice.bar);
+    box.append(driverNotice.bar);
     status = new Gtk.Label({
-        label: 'Ready. Install Battle.net to get started. Downloads happen only when requested.',
+        label: preview ? 'Notification preview only. No downloads or system changes. Recheck from Utilities to repeat the toasts.' :
+            'Ready. Install Battle.net to get started. Downloads happen only when requested.',
         xalign: 0, wrap: true, selectable: true, vexpand: true, valign: Gtk.Align.END,
     });
     box.append(status);
@@ -386,20 +581,46 @@ app.connect('activate', () => {
     });
     refresh();
     window.present();
-    if (args[0] === '--smoke-test') {
-        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 300, () => {
+    if (preview)
+        checkUpdates().catch(error => report(`Notification preview failed: ${error.message}`));
+    if (smokeTest) {
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
             if (!window.get_visible())
                 throw new Error('GTK window did not open.');
-            for (const name of ['reset-battlenet', 'reinstall-battlenet', 'locate-wow', 'backup-wow', 'restore-wow', 'delete-wow', 'recreate-shortcuts']) {
+            for (const name of ['reset-battlenet', 'reinstall-battlenet', 'locate-wow', 'backup-wow', 'restore-wow', 'delete-wow', 'recreate-shortcuts', 'check-updates']) {
                 if (!app.lookup_action(name))
                     throw new Error(`Utility action is missing: ${name}`);
             }
             utilities.popup();
             if (!utilities.get_popover()?.get_visible())
                 throw new Error('Utilities menu did not open.');
-            print('GTK window and utilities menu opened successfully.');
+            if (!preview) {
+                const fixture = notificationPreview('proton');
+                showProtonCheck(fixture.proton);
+                if (!protonNotice.bar.get_revealed())
+                    throw new Error('Proton update notice did not appear.');
+                protonNotice.bar.emit('response', Gtk.ResponseType.CLOSE);
+                if (protonNotice.bar.get_visible())
+                    throw new Error('Update notice did not dismiss.');
+                showProtonCheck({...fixture.proton, updateAvailable: false});
+                if (protonNotice.bar.get_visible())
+                    throw new Error('Up-to-date Proton should not show an update notice.');
+            } else {
+                if (protonNotice.bar.get_visible() !== Boolean(preview.protonError || preview.proton.updateAvailable))
+                    throw new Error('Unexpected Proton preview notice visibility.');
+                if (driverUpdateButton.get_sensitive() || protonUpdateButton.get_sensitive())
+                    throw new Error('Preview update actions must be disabled.');
+                if (!preview.driver?.plan && driverUpdateButton.get_visible())
+                    throw new Error('Advisory-only previews must not show a driver update action.');
+            }
+            print('GTK window, utility menu and update notices verified.');
             app.quit();
             return GLib.SOURCE_REMOVE;
+        });
+    } else if (!preview) {
+        checkUpdates().catch(error => {
+            console.error(error.message);
+            report(`Update check failed: ${error.message}`);
         });
     }
 });
@@ -421,9 +642,12 @@ if (args[0] === '--launch') {
     });
     if (failed)
         imports.system.exit(1);
-} else if (args.length && args[0] !== '--smoke-test') {
-    printerr('Usage: linux-wow-launcher [--launch battlenet|archon|wow|forever]');
-    imports.system.exit(2);
 } else {
+    if (smokeTest) {
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 60000, () => {
+            printerr('GTK smoke test did not complete.');
+            imports.system.exit(1);
+        });
+    }
     app.run([]);
 }

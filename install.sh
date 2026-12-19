@@ -96,10 +96,11 @@ else
     source_dir="$temporary/linux-wow-launcher"
 fi
 [[ -f "$source_dir/src/main.js" && -f "$source_dir/src/core.js" && -f "$source_dir/bin/linux-wow-launcher" ]]
-mkdir -p "$root/app/src" "$root/app/data" "$HOME/.local/bin" \
+mkdir -p "$root/app/src/distros" "$root/app/data" "$HOME/.local/bin" \
     "${XDG_DATA_HOME:-$HOME/.local/share}/applications" \
     "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
 install -m 644 "$source_dir/src/"*.js "$root/app/src/"
+install -m 644 "$source_dir/src/distros/"*.js "$root/app/src/distros/"
 install -m 755 "$source_dir/bin/linux-wow-launcher" "$HOME/.local/bin/linux-wow-launcher"
 install -m 644 "$source_dir/LICENSE" "$root/app/LICENSE"
 install -m 644 "$source_dir/data/io.github.Slackwise.LinuxWoWLauncher.svg" "$root/app/data/"

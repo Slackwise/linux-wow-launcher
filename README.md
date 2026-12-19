@@ -20,8 +20,8 @@ Re-running the installer updates the app without removing games or settings.
 The release archive is SHA-256 checked before installation. This checks
 integrity, not an independent publisher signature.
 
-Supported targets are **x86_64 Ubuntu 26.04, Arch Linux, and CachyOS**.
-The installer also recognizes Fedora's package manager. Other distributions
+Supported targets are **x86_64 Ubuntu 26.04, Arch Linux, CachyOS, and Fedora**.
+Other distributions
 can run it after manually providing the missing dependencies; universal
 compatibility is not guaranteed.
 
@@ -35,8 +35,10 @@ Only missing dependencies are requested from the system package manager:
 
 Ubuntu uses APT (`gjs`, `gir1.2-gtk-4.0`, `curl`, `tar`, `xz-utils`, `coreutils`).
 Arch and CachyOS use pacman (`gjs`, `gtk4`, `curl`, `tar`, `xz`, `coreutils`).
+Fedora uses DNF (`gjs`, `gtk4`, `curl`, `tar`, `xz`, `coreutils`).
 For optional features, the app installs `python3` on Ubuntu or `python` on
 Arch/CachyOS, and `7zip` on either, only if their commands are missing.
+Fedora uses `python3` and `7zip` for those optional features.
 An existing system UMU skips the portable UMU Python check.
 
 System package installation requires administrator authorization; the base
@@ -46,6 +48,7 @@ authorization prompt using `pkexec` (normally available on GNOME), or
 `sudo -A` when an askpass helper is configured. If neither is available,
 the app reports the required package so you can install it manually.
 Nothing downloads Proton or Windows apps just by installing or opening the UI.
+Startup does make read-only update checks as described below.
 An appropriate Vulkan-capable graphics driver must already be installed.
 UMU downloads Valve's matching Steam Linux Runtime on first execution.
 That runtime and Proton require substantial disk space, internet access and
@@ -82,6 +85,55 @@ Existing manually overridden Archon paths are preserved; change them in Archon's
 Settings if necessary. This does not promise Windows-only overlay/process
 injection features will work on Linux. Close Archon and other Windows apps before
 updating Archon or Proton.
+
+### Startup and update checks
+
+After opening its window, the app checks the latest stable Proton-CachyOS
+GitHub release and NVIDIA driver status without blocking normal app controls.
+Use **Utilities > Check Proton and NVIDIA updates** to recheck. Errors are
+shown independently; a failed/offline check is not treated as "up to date."
+Only metadata and package indexes are checked automatically, not application
+binaries. Installation and system changes always require confirmation.
+
+Compact, dismissible in-app notices show available updates and check failures.
+**Details** opens the full result; **Utilities > View update details** remains
+available after dismissal. Proton updates require confirmation and stay
+user-local. Older Proton versions and game files stay.
+
+Newly detected updates also send system toast notifications, deduplicated within
+the session. While the app is running, clicking a toast opens update details;
+it never installs automatically.
+Enable notifications for Linux WoW Launcher in your desktop settings and turn
+off Do Not Disturb to see banners. Install the app locally for its desktop
+identity and icon.
+
+NVIDIA checks detect graphics hardware and the loaded kernel driver first:
+
+- **Ubuntu:** compares installed NVIDIA packages with candidates in the local
+  APT indexes and shows `ubuntu-drivers` recommendations when that tool is
+  available. Cached results are explicitly labelled and may be stale. A confirmed
+  update refreshes APT indexes, then upgrades the installed driver metapackage
+  selection and applicable packages. The app does not silently select a different
+  recommended branch. If no driver is loaded or packaged, it can offer the
+  Ubuntu-recommended package. Loaded unmanaged drivers require manual migration.
+- **Arch/CachyOS:** uses `checkupdates` when already installed for fresh repository
+  data in a separate check database. Without it, cached `pacman -Qu` results are
+  labelled potentially stale. Updates are **advisory-only**: use your distro's
+  system-update or hardware tools yourself. The app never starts a driver or
+  full-system upgrade on these distributions.
+- **Fedora:** compares installed NVIDIA RPM packages with cached DNF candidates,
+  retaining multilib package identities. A confirmed update refreshes metadata
+  and upgrades those packages without enabling vendor switching or automatic
+  package erasure. It does not add RPM Fusion or other repositories, guess a
+  driver series, or migrate unmanaged drivers. Missing drivers/repositories and
+  Fedora Atomic systems require manual setup using distro tools. Allow `akmods`
+  to finish building the kernel module before restarting.
+
+These checks install no extra utilities. Driver updates use the distro package
+manager with administrator authorization, never NVIDIA's standalone installer.
+Kernel/dependency changes may require a restart; the app never restarts the
+system automatically. Secure Boot may require driver-key enrollment using the
+distro's tools. Close Windows applications before updating.
 
 ### Utilities and maintenance
 
@@ -160,8 +212,10 @@ shortcuts, and commands print diagnostics to stderr.
 gjs -m src/main.js
 gjs -m tests/core.test.js
 gjs -m tests/maintenance.test.js
+gjs -m tests/updates.test.js
 bash tests/install.test.sh
 gjs -m src/main.js --smoke-test
+dbus-run-session -- gjs -m tests/notifications.test.js
 bash scripts/package.sh
 bash install.sh --from-source="$PWD"
 ```
@@ -172,6 +226,29 @@ The workflow validates and uploads `linux-wow-launcher.tar.gz`, `SHA256SUMS`,
 and `install.sh` on pushes/PRs. Pushing a `v*` tag publishes them as a GitHub
 release, enabling the copy/paste installer. The archive contains interpreted
 source and an SVG; there is no application build step.
+
+Runtime distro behavior lives in [src/distros/](src/distros/): separate Ubuntu,
+Arch/CachyOS and Fedora adapters handle package dependencies and NVIDIA checks.
+Shared application code dispatches to them; the initial installation script
+retains its own distro-specific dependency setup.
+
+### Hidden notification previews
+
+From the repository, preview actual desktop toasts and in-app notices:
+
+```sh
+gjs -m src/main.js --test-update-notifications=ubuntu
+```
+
+Scenarios: `proton`, `ubuntu`, `arch`, `fedora`, `up-to-date`, and `errors`.
+Previews are visibly marked, skip network checks, and disable software
+installation, launches and maintenance. Recheck from Utilities to repeat them.
+These developer flags are intentionally absent from normal command-line help.
+
+In VS Code, use **Terminal > Run Task** and select a **Toasts** preview task.
+The notification regression task uses a private D-Bus service: it verifies native
+payload delivery and UI behavior without showing real desktop toasts or changing
+system packages.
 
 Third-party applications retain their own licenses. See [LICENSE](LICENSE)
 for this repository's license.

@@ -22,8 +22,11 @@ jobs:
           bash tests/install.test.sh
           gjs -m tests/core.test.js
           gjs -m tests/maintenance.test.js
+          gjs -m tests/updates.test.js
       - name: Open a GTK window
-        run: xvfb-run -a dbus-run-session -- gjs -m src/main.js --smoke-test
+        run: |
+          xvfb-run -a dbus-run-session -- gjs -m src/main.js --smoke-test
+          xvfb-run -a dbus-run-session -- gjs -m tests/notifications.test.js
       - name: Package source (no compilation)
         run: bash scripts/package.sh
       - uses: actions/upload-artifact@v4

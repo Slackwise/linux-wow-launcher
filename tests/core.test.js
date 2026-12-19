@@ -5,6 +5,7 @@ const temporary = GLib.dir_make_tmp('linux-wow-launcher-tests-XXXXXX');
 GLib.setenv('XDG_DATA_HOME', `${temporary}/data`, true);
 GLib.setenv('XDG_CONFIG_HOME', `${temporary}/config`, true);
 const {Launcher, ROOT, APP_ID, exists, selectAsset, desktopQuote, readJson, writeJson} = await import('../src/core.js');
+const {distroById} = await import('../src/distros/index.js');
 
 function assert(condition, message) {
     if (!condition)
@@ -52,6 +53,7 @@ await Promise.resolve().then(async () => {
                 confirmations.push(name);
                 return true;
             });
+            dependencies.distro = () => distroById(manager === 'apt-get' ? 'ubuntu' : manager === 'pacman' ? 'arch' : 'fedora');
             dependencies.findProgram = name => {
                 if (name === manager || name === 'pkexec')
                     return `/usr/bin/${name}`;
@@ -77,6 +79,7 @@ await Promise.resolve().then(async () => {
         }
     }
     const declined = new Launcher();
+    declined.distro = () => distroById('ubuntu');
     declined.findProgram = name => name === 'apt-get' ? '/usr/bin/apt-get' : null;
     declined.run = () => { throw new Error('Unexpected privileged command'); };
     await rejects(() => declined.ensureDependency('python'), 'Installation cancelled');

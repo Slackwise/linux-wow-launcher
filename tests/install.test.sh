@@ -50,6 +50,9 @@ STUB
     fi
     [[ -x "$fixture/home/.local/bin/linux-wow-launcher" ]]
     [[ -f "$fixture/data/linux-wow-launcher/app/src/main.js" ]]
+    for distro in index ubuntu arch fedora; do
+        [[ -f "$fixture/data/linux-wow-launcher/app/src/distros/$distro.js" ]]
+    done
     [[ -f "$fixture/data/linux-wow-launcher/app/data/io.github.Slackwise.LinuxWoWLauncher.svg" ]]
     [[ ! -e "$fixture/data/linux-wow-launcher/proton" ]]
     before=$(wc -l < "$fixture/packages.log")

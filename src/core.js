@@ -1,5 +1,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import {detectDistro} from './distros/index.js';
+import {authorization} from './system.js';
 
 export const APP_ID = 'io.github.Slackwise.LinuxWoWLauncher';
 export const ROOT = GLib.build_filenamev([GLib.get_user_data_dir(), 'linux-wow-launcher']);
@@ -79,14 +81,12 @@ export function startProcess(argv, {cwd, env = {}} = {}) {
     return launcher.spawnv(argv);
 }
 
-export function finishProcess(process) {
+export function processResult(process) {
     return new Promise((resolve, reject) => {
         process.communicate_utf8_async(null, null, (source, result) => {
             try {
                 const [, output] = source.communicate_utf8_finish(result);
-                if (!source.get_successful())
-                    throw new Error(`Command failed: ${output.trim() || 'no diagnostic output'}`);
-                resolve(output);
+                resolve({output, code: source.get_if_exited() ? source.get_exit_status() : -1});
             } catch (error) {
                 reject(error);
             }
@@ -94,11 +94,19 @@ export function finishProcess(process) {
     });
 }
 
+export async function finishProcess(process) {
+    const {output, code} = await processResult(process);
+    if (code !== 0)
+        throw new Error(`Command failed: ${output.trim() || 'no diagnostic output'}`);
+    return output;
+}
+
 export class Launcher {
     constructor(report = () => {}, confirmPackages = async () => false) {
         this.report = report;
         this.confirmPackages = confirmPackages;
         this.findProgram = name => GLib.find_program_in_path(name);
+        this.distro = () => detectDistro();
         this.settings = readJson(CONFIG);
         this.proton = readJson(path(ROOT, 'proton.json'));
         this.prefix = path(ROOT, 'prefix');
@@ -110,6 +118,13 @@ export class Launcher {
         return finishProcess(startProcess(argv, options));
     }
 
+    async runResult(argv, allowedCodes = [0]) {
+        const result = await processResult(startProcess(argv));
+        if (!allowedCodes.includes(result.code))
+            throw new Error(`Command failed: ${result.output.trim() || `exit ${result.code}`}`);
+        return result;
+    }
+
     async ensureDependency(kind) {
         if (!['python', '7zip'].includes(kind))
             throw new Error(`Unknown dependency: ${kind}`);
@@ -117,28 +132,17 @@ export class Launcher {
         const available = () => programs.map(name => this.findProgram(name)).find(Boolean);
         if (available())
             return available();
-        const manager = ['apt-get', 'pacman', 'dnf'].find(name => this.findProgram(name));
-        const packageName = kind === 'python' ? (manager === 'pacman' ? 'python' : 'python3') : '7zip';
-        if (!manager)
+        const distro = this.distro();
+        const packageName = distro?.dependencyPackage(kind) ?? (kind === 'python' ? 'Python 3' : '7-Zip');
+        if (!distro?.manager(this))
             throw new Error(`Install ${packageName} using your distro's package manager, then retry.`);
         if (!await this.confirmPackages(packageName))
             throw new Error(`Installation cancelled. ${packageName} is required for this feature.`);
-        const pkexec = this.findProgram('pkexec');
-        const sudo = this.findProgram('sudo');
-        const authorize = pkexec ? [pkexec] :
-            sudo && GLib.getenv('SUDO_ASKPASS') ? [sudo, '-A'] : null;
+        const authorize = authorization(this);
         if (!authorize)
             throw new Error(`Graphical authorization is unavailable. Install ${packageName} using your package manager, then retry.`);
         this.report(`Installing missing system dependency: ${packageName}. Authorize in the system prompt.`);
-        const executable = this.findProgram(manager);
-        if (manager === 'apt-get')
-            await this.run([...authorize, executable, 'update']);
-        const argumentsByManager = {
-            'apt-get': ['install', '-y', '--no-install-recommends'],
-            pacman: ['-S', '--needed', '--noconfirm'],
-            dnf: ['install', '-y'],
-        };
-        await this.run([...authorize, executable, ...argumentsByManager[manager], packageName]);
+        await distro.installPackages(this, authorize, [packageName]);
         const installed = available();
         if (!installed)
             throw new Error(`Package installation completed but ${programs.join(' / ')} is still missing.`);
@@ -190,13 +194,24 @@ export class Launcher {
         await this.run(['tar', '-xf', archive, '-C', destination, '--no-same-owner']);
     }
 
-    async ensureProton(update = false) {
+    async checkProtonUpdate() {
+        const release = await this.release('CachyOS/proton-cachyos');
+        selectAsset(release, 'proton');
+        const installed = this.proton.directory && exists(path(this.proton.directory, 'proton'));
+        return {
+            release, latestVersion: release.tag_name,
+            installedVersion: installed ? this.proton.version : null,
+            updateAvailable: !installed || this.proton.version !== release.tag_name,
+        };
+    }
+
+    async ensureProton(update = false, checkedRelease = null) {
         if (this.proton.directory && exists(path(this.proton.directory, 'proton')) && !update)
             return;
         if ((await this.run(['uname', '-m'])).trim() !== 'x86_64')
             throw new Error('This launcher currently supports x86_64 Linux only.');
         this.report('Checking latest Proton-CachyOS release...');
-        const release = await this.release('CachyOS/proton-cachyos');
+        const release = checkedRelease ?? await this.release('CachyOS/proton-cachyos');
         const asset = selectAsset(release, 'proton');
         if (this.proton.version === release.tag_name && this.proton.directory &&
             exists(path(this.proton.directory, 'proton')))
