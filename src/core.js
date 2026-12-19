@@ -564,7 +564,7 @@ export class Launcher {
             argv: [...umu, executable, ...args],
             options: {
                 cwd: GLib.path_get_dirname(executable),
-                env: {WINEPREFIX: this.prefix, PROTONPATH: this.proton.directory, GAMEID: 'umu-default', STORE: 'none'},
+                env: {WINEPREFIX: this.prefix, PROTONPATH: this.proton.directory, PROTON_VERB: 'run', GAMEID: 'umu-default', STORE: 'none'},
             },
         };
     }

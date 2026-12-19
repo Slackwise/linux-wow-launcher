@@ -455,7 +455,8 @@ await Promise.resolve().then(async () => {
     const prepared = await backend.prepareLaunch(wow);
     assert(prepared.argv.length === 2 && prepared.argv[1] === wow, 'Paths with spaces must be one argv entry');
     assert(prepared.options.env.WINEPREFIX === backend.prefix &&
-        prepared.options.env.PROTONPATH === proton, 'UMU must use managed prefix and chosen Proton');
+        prepared.options.env.PROTONPATH === proton && prepared.options.env.PROTON_VERB === 'run',
+    'UMU must use the managed prefix and chosen Proton without waiting for other prefix applications to exit');
     await rejects(() => backend.prepareLaunch('/not-installed.exe'), 'Executable not found');
     await rejects(() => backend.run(['sh', '-c', 'echo diagnostic; exit 7']), 'diagnostic');
 

@@ -106,6 +106,19 @@ through Proton, and installed CurseForge versions in their selected mode,
 without first opening the launcher window. Use **Application menu >
 Recreate desktop icons** after installing games or deleting
 shortcuts. It recreates the launcher entry, installed-client entries and artwork.
+Proton launches use `run` rather than `waitforexitandrun`, so WoW and external
+Windows apps can start while Battle.net is open in the shared prefix.
+
+Copying or selecting WoW files does not register them in Battle.net's install
+database. In Battle.net, select the corresponding game and use **Locate Game**,
+choosing the complete `World of Warcraft` folder containing `.build.info` and
+`Data`, not `_retail_` or `_forever_`. For a managed copy in the default data
+directory, browse to `Z:\home\<user>\.local\share\linux-wow-launcher\games\World of Warcraft`.
+Battle.net stores preferences in
+`prefix/drive_c/users/steamuser/AppData/Roaming/Battle.net/Battle.net.config`,
+but game registration is kept separately in
+`prefix/drive_c/ProgramData/Battle.net/Agent/product.db`. The app does not edit
+that internal database; **Locate Game** lets Battle.net register and verify the files.
 Battle.net uses its Proton-generated icon when available, and WoW shortcuts use
 icons extracted from their selected executables. If an icon cannot be read, a
 generic icon is used and recreation reports the problem.
@@ -159,7 +172,7 @@ else
     umu=(python3 "$root/umu/umu-run")
 fi
 (cd "$(dirname "$exe")" && WINEPREFIX="$root/prefix" PROTONPATH="$proton" \
-    GAMEID=umu-default STORE=none "${umu[@]}" "$exe")
+    PROTON_VERB=run GAMEID=umu-default STORE=none "${umu[@]}" "$exe")
 ```
 
 The command runs Battle.net and may update its own files. If UMU reports it
