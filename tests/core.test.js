@@ -9,7 +9,7 @@ const {Launcher, ROOT, APP_ID, exists, installLauncherDesktop, selectAsset, desk
     battleNetGameCode, isWowTestClient, wowEditionGroup} = await import('../src/core.js');
 const {distroById} = await import('../src/distros/index.js');
 const {CurseForge} = await import('../src/curseforge.js');
-const {extractWindowsIcon} = await import('../src/windows-icons.js');
+const {decodeWindowsIcon, extractWindowsIcon} = await import('../src/windows-icons.js');
 const {missingRuntimePackages, validateAptRuntimePlan} = await import('../src/battlenet-runtime.js');
 const {GameProcesses} = await import('../src/game-processes.js');
 const {mergeBattleNetProductDatabases} = await import('../src/battlenet-registration.js');
@@ -177,6 +177,32 @@ const asset = name => ({
 });
 let failure = false;
 await Promise.resolve().then(async () => {
+    for (const is64 of [false, true]) {
+        const executable = `${temporary}/icon-${is64}.exe`;
+        file(executable, iconExecutable(0xff0000ff, is64));
+        const icon = extractWindowsIcon(executable);
+        assert(decodeWindowsIcon(icon).get_width() === 4, 'PNG icon resources must decode from 32- and 64-bit executables');
+        const invalid = icon.slice();
+        new DataView(invalid.buffer).setUint32(18, invalid.length + 1, true);
+        throws(() => decodeWindowsIcon(invalid), 'bounds');
+    }
+    const bitmapIcon = new Uint8Array(22 + 40 + 4 * 4 * 4 + 4 * 4);
+    const bitmap = new DataView(bitmapIcon.buffer);
+    bitmap.setUint16(2, 1, true);
+    bitmap.setUint16(4, 1, true);
+    bitmapIcon[6] = 4;
+    bitmapIcon[7] = 4;
+    bitmap.setUint16(10, 1, true);
+    bitmap.setUint16(12, 32, true);
+    bitmap.setUint32(14, bitmapIcon.length - 22, true);
+    bitmap.setUint32(18, 22, true);
+    bitmap.setUint32(22, 40, true);
+    bitmap.setUint32(26, 4, true);
+    bitmap.setUint32(30, 8, true);
+    bitmap.setUint16(34, 1, true);
+    bitmap.setUint16(36, 32, true);
+    assert(decodeWindowsIcon(bitmapIcon).get_width() === 4, 'Bitmap icon resources must continue to decode');
+
     for (const manager of ['apt-get', 'pacman', 'dnf']) {
         for (const kind of ['python', '7zip']) {
             const calls = [];
