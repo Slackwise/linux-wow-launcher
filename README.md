@@ -124,8 +124,11 @@ scheduled day, around **9 a.m. Pacific time** (PST/PDT).
 If the app is closed, it catches up on the next launch. A failed check is not
 retried automatically until the next scheduled day, and an early catch-up
 prevents another automatic check that day. Use **Application menu > Check
-launcher, Proton, UMU and NVIDIA updates** to recheck at any time. Checks do not block
-normal app controls. Errors are shown independently, never as "up to date."
+launcher, Proton, UMU and NVIDIA updates** to recheck at any time. While checks
+or other operations run, the app shows an activity bar and temporarily disables
+other controls. The bar indicates activity, not a percentage; controls return
+when processing finishes. Running games do not keep the controls disabled.
+Errors are shown independently, never as "up to date."
 Only metadata and package indexes are checked automatically, not application
 binaries. Installation and system changes always require confirmation.
 

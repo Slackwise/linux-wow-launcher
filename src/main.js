@@ -23,12 +23,18 @@ const app = new Gtk.Application({
 let launcher;
 let window;
 let status;
+let progress;
+let progressTimer = 0;
+let statusRevision = 0;
 let busy = false;
 const controls = [];
 const launchControls = [];
 const maintenanceActions = [];
 const itemActions = [];
+const detailActions = [];
+const interactiveAreas = [];
 const running = new Set();
+const pendingBackgroundMessages = [];
 let drivers;
 let checkingUpdates = false;
 let checkUpdatesAction;
@@ -59,8 +65,39 @@ let curseforgeModes = [];
 
 function report(message) {
     print(message);
-    if (status)
+    if (status) {
         status.set_label(message);
+        statusRevision++;
+    }
+}
+
+function reportBackground(message) {
+    if (busy || checkingUpdates) {
+        print(message);
+        pendingBackgroundMessages.push(message);
+    } else {
+        report(message);
+    }
+}
+
+function updateProgress() {
+    const active = busy || checkingUpdates;
+    progress.set_opacity(active ? 1 : 0);
+    if (active && !progressTimer) {
+        progress.pulse();
+        progressTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+            progress.pulse();
+            return GLib.SOURCE_CONTINUE;
+        });
+    } else if (!active && progressTimer) {
+        GLib.source_remove(progressTimer);
+        progressTimer = 0;
+        progress.set_fraction(0);
+    }
+    if (!active && pendingBackgroundMessages.length) {
+        status.set_label(`${status.get_label()}\n${pendingBackgroundMessages.splice(0).join('\n')}`);
+        statusRevision++;
+    }
 }
 
 function confirm(title, detail, acceptLabel = 'Continue', parent = window) {
@@ -97,6 +134,12 @@ async function confirmMaintenance(title, detail, label) {
 }
 
 function refresh() {
+    const processing = busy || checkingUpdates;
+    for (const area of interactiveAreas)
+        area.set_sensitive(!processing);
+    for (const action of detailActions)
+        action.set_enabled(!processing);
+    updateProgress();
     if (variantGroups.length) {
         const variants = launcher.wowVariants();
         for (const group of variantGroups) {
@@ -118,20 +161,19 @@ function refresh() {
         }
     }
     for (const [button, kind] of launchControls)
-        button.set_sensitive(!preview && !busy && Boolean(launcher.executable(kind)));
+        button.set_sensitive(!preview && !processing && Boolean(launcher.executable(kind)));
     for (const control of controls)
-        control.set_sensitive(!preview && !busy);
+        control.set_sensitive(!preview && !processing);
     for (const group of variantGroups)
-        group.button.set_sensitive(!preview && !busy && group.kinds.length > 0);
+        group.button.set_sensitive(!preview && !processing && group.kinds.length > 0);
     if (curseforgeLaunchButton) {
         const mode = curseforgeModes[curseforgeDropdown.get_selected()]?.id;
-        curseforgeLaunchButton.set_sensitive(!preview && !busy && Boolean(mode && launcher.curseforge.executable(mode)));
+        curseforgeLaunchButton.set_sensitive(!preview && !processing && Boolean(mode && launcher.curseforge.executable(mode)));
     }
     for (const [action, kind] of maintenanceActions)
-        action.set_enabled(!preview && !busy && !running.size &&
-            (action.get_name() !== 'uninstall' || !checkingUpdates) && (!kind || Boolean(launcher.executable(kind))));
+        action.set_enabled(!preview && !processing && !running.size && (!kind || Boolean(launcher.executable(kind))));
     for (const action of itemActions)
-        action.set_enabled(!preview && !busy);
+        action.set_enabled(!preview && !processing);
     checkUpdatesAction?.set_enabled(!busy && !checkingUpdates);
     launcherUpdateButton?.set_sensitive(!preview && !busy && !checkingUpdates && Boolean(launcherCheck?.updateAvailable));
     protonUpdateButton?.set_sensitive(!preview && !busy && !running.size && !checkingUpdates && Boolean(protonCheck?.updateAvailable));
@@ -233,10 +275,13 @@ function updateNotice(operation, kind) {
     return {bar, label, action};
 }
 
-async function checkUpdates() {
-    if (checkingUpdates)
+async function checkUpdates(nested = false) {
+    if (checkingUpdates || (busy && !nested))
         return;
+    const standalone = !busy;
     checkingUpdates = true;
+    if (standalone && !preview)
+        report('Checking for updates...');
     launcherCheck = null;
     protonCheck = null;
     umuCheck = null;
@@ -280,6 +325,9 @@ async function checkUpdates() {
                 ]);
         }
         publishUpdateNotifications(app, protonCheck, driverCheck, notified, Boolean(preview), umuCheck, launcherCheck);
+        if (standalone && !preview)
+            report([launcherCheck, protonCheck, umuCheck, driverCheck].every(Boolean) ?
+                'Update checks complete.' : 'Some update checks failed. See the notices for details.');
     } finally {
         checkingUpdates = false;
         refresh();
@@ -355,19 +403,21 @@ async function updateDriver() {
     if (await confirmMaintenance('Update NVIDIA using the distro package manager?',
         `${check.plan.description}\n\nAdministrator authorization is required. Kernel packages or other dependencies may change. Secure Boot may require driver-key enrollment using distro tools. Restart afterward if required; this app will not restart the system.`, 'Authorize update')) {
         await drivers.update(check);
-        await checkUpdates();
+        await checkUpdates(true);
     }
 }
 
-async function perform(operation) {
+async function perform(operation, label = 'Working') {
     if (preview) {
         report('Notification preview mode: installation and maintenance are disabled.');
         return;
     }
-    if (busy)
+    if (busy || checkingUpdates)
         return;
     busy = true;
     app.hold();
+    report(`${label.replace(/(?:\.\.\.|…)$/, '')}...`);
+    const startingRevision = statusRevision;
     refresh();
     try {
         await operation();
@@ -375,6 +425,8 @@ async function perform(operation) {
         console.error(error.message);
         report(`Error: ${error.message}`);
     } finally {
+        if (statusRevision === startingRevision)
+            report('Ready.');
         busy = false;
         refresh();
         app.release();
@@ -387,15 +439,15 @@ async function launch(kind) {
     running.add(process);
     report(`Started ${kind}.${['curseforge-native', 'curseforge-appimage'].includes(kind) ? '' : ' First launch may download the Steam runtime.'}`);
     app.hold();
-    finishProcess(process).then(() => report(`${kind} closed.`), error => {
+    finishProcess(process).then(() => reportBackground(`${kind} closed.`), error => {
         console.error(error.message);
-        report(`Error: ${error.message}`);
+        reportBackground(`Error: ${error.message}`);
     }).then(() => {
         launcher.shortcuts();
         refresh();
     }).catch(error => {
         console.error(error.message);
-        report(`Error: ${error.message}`);
+        reportBackground(`Error: ${error.message}`);
     }).finally(() => {
         running.delete(process);
         refresh();
@@ -697,7 +749,7 @@ async function uninstall() {
 function menus() {
     const add = (section, name, label, operation, kind, maintenance = true) => {
         const action = new Gio.SimpleAction({name});
-        action.connect('activate', () => perform(operation));
+        action.connect('activate', () => perform(operation, label));
         app.add_action(action);
         if (maintenance)
             maintenanceActions.push([action, kind]);
@@ -739,7 +791,7 @@ function menus() {
     const updates = new Gio.Menu();
     checkUpdatesAction = new Gio.SimpleAction({name: 'check-updates'});
     checkUpdatesAction.connect('activate', () => {
-        if (checkingUpdates)
+        if (checkingUpdates || busy)
             return;
         if (!preview) {
             try {
@@ -764,6 +816,7 @@ function menus() {
         const action = new Gio.SimpleAction({name});
         action.connect('activate', () => showUpdateDetails(kind));
         app.add_action(action);
+        detailActions.push(action);
         if (label)
             updates.append(label, `app.${name}`);
     }
@@ -793,7 +846,7 @@ function sectionTitle(label) {
 
 function button(label, operation, kind) {
     const widget = new Gtk.Button({label});
-    widget.connect('clicked', () => perform(operation));
+    widget.connect('clicked', () => perform(operation, label));
     if (kind)
         launchControls.push([widget, kind]);
     else
@@ -888,6 +941,7 @@ app.connect('activate', () => {
     const menuModels = menus();
     const header = new Gtk.HeaderBar();
     const applicationMenu = menuButton(menuModels.application, 'Application menu', 'open-menu-symbolic');
+    interactiveAreas.push(applicationMenu);
     header.pack_end(applicationMenu);
     window.set_titlebar(header);
     const box = new Gtk.Box({
@@ -895,6 +949,7 @@ app.connect('activate', () => {
         margin_top: 12, margin_bottom: 12, margin_start: 16, margin_end: 16,
     });
     const battleNetFrame = new Gtk.Frame();
+    interactiveAreas.push(battleNetFrame);
     const battleNetBox = sectionBox();
     battleNetFrame.set_child(battleNetBox);
     const battleNetRow = new Gtk.Box({spacing: 10});
@@ -906,6 +961,7 @@ app.connect('activate', () => {
     battleNetBox.append(battleNetRow);
     box.append(battleNetFrame);
     const gameFrame = new Gtk.Frame();
+    interactiveAreas.push(gameFrame);
     const gameBox = sectionBox();
     gameFrame.set_child(gameBox);
     const gameHeading = new Gtk.Box({spacing: 10});
@@ -949,6 +1005,7 @@ app.connect('activate', () => {
     gameBox.append(variantRow('test', 'PTR / Beta'));
     box.append(gameFrame);
     const externalApps = new Gtk.Frame({label: 'External Apps'});
+    interactiveAreas.push(externalApps);
     const externalBox = sectionBox();
     externalApps.set_child(externalBox);
     const curseforgeRow = new Gtk.Box({spacing: 10});
@@ -982,17 +1039,25 @@ app.connect('activate', () => {
     box.append(protonNotice.bar);
     box.append(umuNotice.bar);
     box.append(driverNotice.bar);
+    interactiveAreas.push(launcherNotice.bar, protonNotice.bar, umuNotice.bar, driverNotice.bar);
     status = new Gtk.Label({
         label: preview ? 'Notification preview only. No downloads or system changes. Recheck from the application menu to repeat the toasts.' :
             'Ready. Install Battle.net to get started. Downloads happen only when requested.',
-        xalign: 0, wrap: true, selectable: true, vexpand: true, valign: Gtk.Align.END,
+        xalign: 0, wrap: true, selectable: true,
     });
-    status.add_css_class('dim-label');
-    box.append(status);
+    progress = new Gtk.ProgressBar({hexpand: true, opacity: 0, pulse_step: 0.1});
+    progress.update_property([Gtk.AccessibleProperty.LABEL], ['Operation in progress; duration unknown']);
+    const footer = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 4,
+        margin_bottom: 12, margin_start: 16, margin_end: 16});
+    footer.append(status);
+    footer.append(progress);
     const scroll = new Gtk.ScrolledWindow({hscrollbar_policy: Gtk.PolicyType.NEVER,
-        vscrollbar_policy: Gtk.PolicyType.AUTOMATIC, propagate_natural_height: true});
+        vscrollbar_policy: Gtk.PolicyType.AUTOMATIC, propagate_natural_height: true, vexpand: true});
     scroll.set_child(box);
-    window.set_child(scroll);
+    const layout = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL});
+    layout.append(scroll);
+    layout.append(footer);
+    window.set_child(layout);
     const adjustment = scroll.get_vadjustment();
     let previousContentHeight = 0;
     let resizePending = false;
@@ -1189,6 +1254,79 @@ app.connect('activate', () => {
                 };
                 const checkPicker = async () => {
                     try {
+                        await idle();
+                        let finishOperation;
+                        const task = perform(() => new Promise(resolve => { finishOperation = resolve; }), 'Test operation');
+                        if (progress.get_opacity() !== 1 || !progressTimer || status.get_label() !== 'Test operation...' ||
+                            interactiveAreas.some(area => area.get_sensitive()) ||
+                            detailActions.some(action => action.get_enabled()) ||
+                            maintenanceActions.some(([action]) => action.get_enabled()) ||
+                            itemActions.some(action => action.get_enabled()) || checkUpdatesAction.get_enabled())
+                            throw new Error('Processing must show progress and disable every interactive area.');
+                        let overlapping = false;
+                        await perform(() => { overlapping = true; });
+                        if (overlapping)
+                            throw new Error('A second operation must not start while processing.');
+                        report('Test operation in progress.');
+                        reportBackground('A launched application closed.');
+                        if (status.get_label() !== 'Test operation in progress.')
+                            throw new Error('Background process messages must not replace active progress.');
+                        finishOperation();
+                        await task;
+                        if (progress.get_opacity() !== 0 || progressTimer || !applicationMenu.get_sensitive() ||
+                            !gameFrame.get_sensitive() ||
+                            status.get_label() !== 'Test operation in progress.\nA launched application closed.')
+                            throw new Error('Finishing processing must restore controls and preserve status.');
+                        await perform(async () => { throw new Error('simulated operation failure'); }, 'Test failure');
+                        if (progress.get_opacity() !== 0 || !applicationMenu.get_sensitive() ||
+                            status.get_label() !== 'Error: simulated operation failure')
+                            throw new Error('A failed operation must stop progress, restore controls and show its error.');
+                        const originalLauncherCheck = launcher.selfUpdate.check;
+                        const originalProtonCheck = launcher.checkProtonUpdate;
+                        const originalUmuCheck = launcher.checkUmuUpdate;
+                        const originalDriverCheck = drivers.check;
+                        const updateFixture = notificationPreview('up-to-date');
+                        let finishCheck;
+                        launcher.selfUpdate.check = () => new Promise(resolve => { finishCheck = resolve; });
+                        launcher.checkProtonUpdate = async () => updateFixture.proton;
+                        launcher.checkUmuUpdate = async () => updateFixture.umu;
+                        drivers.check = async () => updateFixture.driver;
+                        try {
+                            const check = checkUpdates();
+                            if (progress.get_opacity() !== 1 || !checkingUpdates ||
+                                interactiveAreas.some(area => area.get_sensitive()) ||
+                                maintenanceActions.some(([action]) => action.get_enabled()) ||
+                                itemActions.some(action => action.get_enabled()) || checkUpdatesAction.get_enabled())
+                                throw new Error('Update checks must show progress and disable controls.');
+                            overlapping = false;
+                            await perform(() => { overlapping = true; });
+                            if (overlapping)
+                                throw new Error('An operation must not start during an update check.');
+                            finishCheck(updateFixture.launcher);
+                            await check;
+                            if (progress.get_opacity() !== 0 || !applicationMenu.get_sensitive() ||
+                                status.get_label() !== 'Update checks complete.')
+                                throw new Error('Update checks must restore controls when finished.');
+                            launcher.selfUpdate.check = async () => { throw new Error('simulated update check failure'); };
+                            await checkUpdates();
+                            if (progress.get_opacity() !== 0 || !applicationMenu.get_sensitive() ||
+                                status.get_label() !== 'Some update checks failed. See the notices for details.' ||
+                                !launcherNotice.bar.get_visible())
+                                throw new Error('Failed update checks must restore controls and show their failure.');
+                            launcher.selfUpdate.check = async () => updateFixture.launcher;
+                            await perform(async () => {
+                                await checkUpdates(true);
+                                if (progress.get_opacity() !== 1 || interactiveAreas.some(area => area.get_sensitive()))
+                                    throw new Error('Nested update checks must not end the active operation.');
+                            }, 'Nested update check');
+                            if (progress.get_opacity() !== 0 || !applicationMenu.get_sensitive())
+                                throw new Error('Nested update checks must restore controls after the operation.');
+                        } finally {
+                            launcher.selfUpdate.check = originalLauncherCheck;
+                            launcher.checkProtonUpdate = originalProtonCheck;
+                            launcher.checkUmuUpdate = originalUmuCheck;
+                            drivers.check = originalDriverCheck;
+                        }
                         const choice = chooseInstall();
                         await idle();
                         const picker = dialogByTitle('Existing WoW installations');
