@@ -714,7 +714,8 @@ await Promise.resolve().then(async () => {
     const cf = new Launcher();
     cf.distro = () => distroById('arch');
     cf.iconCache = {};
-    cf.curseforge.nativeIcon = () => archonIcon;
+    cf.cacheIcon('curseforge', GdkPixbuf.Pixbuf.new_from_file(archonIcon));
+    cf.cacheIcon('curseforge-windows', GdkPixbuf.Pixbuf.new_from_file(archonIcon));
     assert(cf.curseforge.modes().map(mode => mode.id).join() === 'appimage,windows',
         'Non-Ubuntu distros must not offer the Ubuntu package');
     let downloadUrl;
@@ -728,14 +729,23 @@ await Promise.resolve().then(async () => {
     assert(cfLaunch.argv[0].endsWith('CurseForge.AppImage') &&
         cfLaunch.options.env.APPIMAGE_EXTRACT_AND_RUN === '1', 'AppImage must launch natively without FUSE');
     const cfShortcut = `${temporary}/data/applications/${APP_ID}.curseforge-appimage.desktop`;
-    const cfIcon = cf.applicationIcon('curseforge-appimage');
-    assert(cfIcon?.startsWith(`${ROOT}/shortcut-icons/curseforge-`) && readIcon(cfShortcut) === cfIcon &&
-        cf.applicationIcon('curseforge-native') === cfIcon && cf.applicationIcon('curseforge-windows') === cfIcon,
-    'The installed package icon must be cached and shared by CurseForge rows and shortcuts');
-    cf.curseforge.nativeIcon = () => null;
+    const cfIcon = `${dataDir}/curseforge.png`;
+    assert(readIcon(cfShortcut) === cfIcon, 'CurseForge shortcuts must use the bundled icon');
+    cf.curseforge.modes = () => ['native', 'appimage', 'windows'].map(id => ({id, label: id}));
+    cf.curseforge.executable = () => '/fixture/curseforge';
+    cf.shortcuts();
+    for (const mode of ['native', 'appimage', 'windows']) {
+        const desktop = `${temporary}/data/applications/${APP_ID}.curseforge-${mode}.desktop`;
+        assert(cf.applicationIcon(`curseforge-${mode}`) === cfIcon && readIcon(desktop) === cfIcon,
+            `CurseForge ${mode} rows and shortcuts must prefer bundled artwork over old cached icons`);
+        file(desktop, '[Desktop Entry]\nType=Application\nIcon=applications-games\n');
+    }
     installLauncherDesktop(cf.bin);
-    assert(readIcon(cfShortcut) === cfIcon && new Launcher().applicationIcon('curseforge-appimage') === cfIcon,
-        'Reinstalling must preserve cached CurseForge shortcut icons when the source is unavailable');
+    for (const mode of ['native', 'appimage', 'windows'])
+        assert(readIcon(`${temporary}/data/applications/${APP_ID}.curseforge-${mode}.desktop`) === cfIcon,
+            `Reinstalling must migrate the CurseForge ${mode} shortcut to bundled artwork`);
+    delete cf.curseforge.modes;
+    delete cf.curseforge.executable;
     cf.download = () => { throw new Error('Already installed must not download'); };
     await cf.curseforge.install('appimage');
     await rejects(() => cf.curseforge.install('appimage', true), 'Already installed must not download');

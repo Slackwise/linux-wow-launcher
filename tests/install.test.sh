@@ -175,12 +175,15 @@ if command -v gjs >/dev/null && gjs -c 'imports.gi.versions.Gtk="4.0"; imports.g
     printf '\n' >> "$fixture/alternate/data/io.github.Slackwise.LinuxWoWLauncher.svg"
     printf '[Desktop Entry]\nType=Application\nIcon=%s\n' "$original_icon" > \
         "$fixture/data/applications/io.github.Slackwise.LinuxWoWLauncher.battlenet.desktop"
+    printf '[Desktop Entry]\nType=Application\nIcon=%s\n' "$original_icon" > \
+        "$fixture/data/applications/io.github.Slackwise.LinuxWoWLauncher.curseforge-appimage.desktop"
     run_real_installer "$fixture/alternate" >/dev/null
     updated_icon=$(sed -n 's/^Icon=//p' "$desktop")
     [[ $original_icon != "$updated_icon" ]]
     cmp "$fixture/alternate/data/io.github.Slackwise.LinuxWoWLauncher.svg" \
         "$updated_icon"
     grep -Fx "Icon=$root/app/data/battlenet.png" "$fixture/data/applications/io.github.Slackwise.LinuxWoWLauncher.battlenet.desktop"
+    grep -Fx "Icon=$root/app/data/curseforge.png" "$fixture/data/applications/io.github.Slackwise.LinuxWoWLauncher.curseforge-appimage.desktop"
     if command -v desktop-file-validate >/dev/null; then
         desktop-file-validate "$desktop"
     fi

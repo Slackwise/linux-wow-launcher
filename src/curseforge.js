@@ -21,17 +21,6 @@ export class CurseForge {
         return modes;
     }
 
-    nativeIcon() {
-        for (const size of [512, 256, 128, 64, 48, 32, 24, 16]) {
-            for (const directory of GLib.get_system_data_dirs()) {
-                const filename = path(directory, 'icons', 'hicolor', `${size}x${size}`, 'apps', 'curseforge.png');
-                if (exists(filename))
-                    return filename;
-            }
-        }
-        return null;
-    }
-
     executable(mode) {
         if (mode === 'native')
             return this.launcher.distro()?.curseforgeNativeExecutable?.() ?? null;

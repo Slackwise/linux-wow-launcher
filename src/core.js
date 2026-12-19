@@ -87,6 +87,7 @@ function bundledIcon(kind) {
     const group = isWowKind(kind) ? wowEditionGroup(kind) : null;
     const name = kind === 'battlenet' ? 'battlenet.png' :
         kind === 'archon' ? 'archon.png' :
+        ['curseforge-native', 'curseforge-appimage', 'curseforge-windows'].includes(kind) ? 'curseforge.png' :
         group === 'retail' ? 'wow-retail.png' :
             group === 'forever' ? 'wow-forever.png' :
                 group === 'classic' ? 'wow-classic.png' : null;
@@ -1542,9 +1543,7 @@ export class Launcher {
     }
 
     applicationIcon(kind) {
-        return bundledIcon(kind) ??
-            (typeof kind === 'string' && kind.startsWith('curseforge-') ? this.cachedIcon('curseforge') : null) ??
-            this.cachedIcon(kind);
+        return bundledIcon(kind) ?? this.cachedIcon(kind);
     }
 
     cacheIcon(kind, pixbuf) {
@@ -1571,16 +1570,6 @@ export class Launcher {
         const curseforgeModes = this.curseforge.modes();
         for (const mode of curseforgeModes)
             labels[`curseforge-${mode.id}`] = `CurseForge (${mode.label})`;
-        if (curseforgeModes.some(mode => this.curseforge.executable(mode.id))) {
-            const source = this.curseforge.nativeIcon();
-            if (source) {
-                try {
-                    this.cacheIcon('curseforge', GdkPixbuf.Pixbuf.new_from_file(source));
-                } catch (error) {
-                    warnings.push(`CurseForge: ${error.message}`);
-                }
-            }
-        }
         const showTestClients = readJson(CONFIG).showTestClients === true;
         for (const variant of this.wowVariants()) {
             if (showTestClients || !isWowTestClient(variant.kind, variant.executable))
@@ -1607,9 +1596,7 @@ export class Launcher {
                 const bundled = bundledIcon(kind);
                 if (bundled) {
                     shortcutIcon = bundled;
-                } else if (kind.startsWith('curseforge-') && this.cachedIcon('curseforge')) {
-                    shortcutIcon = this.cachedIcon('curseforge');
-                } else if (isWowKind(kind) || kind === 'curseforge-windows') {
+                } else if (isWowKind(kind)) {
                     const bytes = extractWindowsIcon(executable);
                     if (!bytes)
                         throw new Error('No Windows icon resource found');

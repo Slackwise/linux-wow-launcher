@@ -88,10 +88,9 @@ It uses the current GTK theme, including dark and high-contrast themes, without
 requiring libadwaita. The resizable window has no maximize button and scrolls
 as more clients or update notices appear.
 
-Application rows use the bundled Battle.net, Archon, and WoW edition icons.
-CurseForge uses the icon from its installed Linux package when available;
-Windows CurseForge and unrecognized WoW editions can use icons extracted from
-their executables. These icons are cached locally. Selecting a client,
+Application rows use the bundled Battle.net, Archon, CurseForge, and known WoW
+edition icons. Unrecognized WoW editions can use icons extracted from their
+executables and cached locally. Selecting a client,
 installing an app, or choosing **Recreate desktop icons** refreshes them.
 Unavailable artwork uses a symbolic fallback.
 
@@ -202,9 +201,8 @@ Battle.net stores preferences in
 `prefix/drive_c/users/steamuser/AppData/Roaming/Battle.net/Battle.net.config`,
 while game registration is kept separately in
 `prefix/drive_c/ProgramData/Battle.net/Agent/product.db`.
-Battle.net, Archon, and known WoW editions use the bundled icons. CurseForge
-uses its installed Linux package icon when available; Windows CurseForge and
-unknown WoW editions can use extracted icons. If an icon cannot be read, a
+Battle.net, Archon, CurseForge, and known WoW editions use the bundled icons.
+Unknown WoW editions can use extracted icons. If an icon cannot be read, a
 generic icon is used and recreation reports the problem.
 These are standard `.desktop` entries, not
 files copied to the physical desktop (GNOME desktop-icon support is optional).
