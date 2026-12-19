@@ -6,7 +6,7 @@ const vanished = error => typeof error.matches === 'function' &&
     (error.matches(Gio.io_error_quark(), Gio.IOErrorEnum.NOT_FOUND) ||
         error.matches(Gio.io_error_quark(), Gio.IOErrorEnum.NOT_DIRECTORY));
 
-function identity(filename) {
+export function identity(filename) {
     const info = Gio.File.new_for_path(filename).query_info('unix::device,unix::inode', Gio.FileQueryInfoFlags.NONE, null);
     return `${info.get_attribute_as_string('unix::device')}:${info.get_attribute_as_string('unix::inode')}`;
 }
@@ -92,6 +92,68 @@ export class GameProcesses {
             enumerator.close(null);
         }
         return result;
+    }
+
+    inspectAppImage(pid, appIdentity, names) {
+        if (!Number.isInteger(pid) || pid <= 0 || pid > 2147483647)
+            throw new Error('Invalid process ID.');
+        const folder = path(this.proc, String(pid));
+        try {
+            const info = Gio.File.new_for_path(folder).query_info('unix::uid', Gio.FileQueryInfoFlags.NONE, null);
+            if (info.get_attribute_uint32('unix::uid') !== this.uid)
+                return null;
+            const command = contents(path(folder, 'cmdline')).split('\0')[0];
+            const name = GLib.path_get_basename(command).toLowerCase();
+            if (!names.has(name))
+                return null;
+            const image = contents(path(folder, 'environ')).split('\0')
+                .find(entry => entry.startsWith('APPIMAGE='))?.slice('APPIMAGE='.length);
+            if (!image || !GLib.path_is_absolute(image) || identity(image) !== appIdentity)
+                return null;
+            const stat = contents(path(folder, 'stat'));
+            const fields = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/);
+            if (!/^\d+$/.test(fields[19]))
+                throw new Error(`Could not read the start time of process ${pid}.`);
+            return fields[0] === 'Z' ? null : {pid, startTime: fields[19]};
+        } catch (error) {
+            if (vanished(error))
+                return null;
+            throw error;
+        }
+    }
+
+    scanAppImage(executable, names) {
+        const appIdentity = identity(executable);
+        const processes = [];
+        const enumerator = Gio.File.new_for_path(this.proc).enumerate_children('standard::name',
+            Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
+        try {
+            let info;
+            while ((info = enumerator.next_file(null))) {
+                const name = info.get_name();
+                if (!/^[1-9]\d*$/.test(name))
+                    continue;
+                const process = this.inspectAppImage(Number(name), appIdentity, names);
+                if (process)
+                    processes.push(process);
+            }
+        } finally {
+            enumerator.close(null);
+        }
+        return processes;
+    }
+
+    async stopAppImage(executable, names, processes, run) {
+        const appIdentity = identity(executable);
+        let stopped = 0;
+        for (const process of processes) {
+            const current = this.inspectAppImage(process.pid, appIdentity, names);
+            if (!current || current.startTime !== process.startTime)
+                continue;
+            await run(['kill', '-KILL', String(process.pid)]);
+            stopped++;
+        }
+        return stopped;
     }
 
     inspectPrefix(pid, prefixIdentity, names = null, roots = null) {

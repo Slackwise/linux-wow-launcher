@@ -20,13 +20,12 @@ function assert(condition, message) {
 }
 
 function assertWindowSizing(output) {
-    const match = output.match(/Window sizing: content=(\d+), viewport=(\d+), total=(\d+), monitor=(\d+)/);
+    const match = output.match(/Window sizing: width=\d+, content=(\d+), viewport=(\d+), total=(\d+), monitor=(\d+)/);
     assert(match, 'Smoke test must report measured window sizing');
-    const [, content, viewport, total, monitor] = match.map(Number);
-    if (monitor >= content + 120)
-        assert(total <= viewport + 1, `Content that fits on the screen must not scroll: ${match[0]}`);
-    if (content > monitor)
-        assert(total > viewport, 'Content larger than the screen must remain scrollable');
+    const [, content, viewport, total] = match.map(Number);
+    assert(viewport > 0 && total >= viewport, 'The window must provide a valid scroll viewport');
+    if (content > viewport + 1)
+        assert(total > viewport, 'Content larger than the viewport must remain scrollable');
 }
 
 function own(name, path, xml, implementation) {

@@ -6,6 +6,7 @@ import {APP_ID, ROOT, Launcher, isWowKind, isWowTestClient, launcherIconName, wo
 import {DriverUpdates} from './drivers.js';
 import {notificationPreview, publishUpdateNotifications} from './notifications.js';
 import {runUpdateChecks, UpdateSchedule} from './update-schedule.js';
+import {Tray} from './tray.js';
 
 const args = ARGV;
 const smokeTest = args.includes('--smoke-test');
@@ -66,11 +67,17 @@ let updateSchedule;
 const variantGroups = [];
 let testClientsSwitch;
 let restoringTestClients = false;
+let restoringCompanions = false;
+let restoringCurseforgeMode = false;
+let restoringTray = false;
+let tray;
+let trayHeld = false;
 let curseforgeDropdown;
 let curseforgeLaunchButton;
 let curseforgeModes = [];
 let battleNetButton;
 let quitConfirmation = false;
+let quitting = false;
 
 function report(message) {
     print(message);
@@ -111,6 +118,8 @@ function updateProgress() {
 
 function confirm(title, detail, acceptLabel = 'Continue', parent = window) {
     Gtk.init();
+    if (parent && !parent.get_visible())
+        parent.present();
     const dialog = new Gtk.MessageDialog({
         transient_for: parent ?? null, modal: true,
         message_type: Gtk.MessageType.QUESTION,
@@ -140,6 +149,121 @@ async function confirmMaintenance(title, detail, label) {
     if (!accepted)
         report('Cancelled. No files were changed.');
     return accepted;
+}
+
+function notifyWhenHidden(title, message) {
+    if (!window || window.get_visible())
+        return;
+    const notification = new Gio.Notification();
+    notification.set_title(title);
+    notification.set_body(message);
+    app.send_notification('tray-status', notification);
+}
+
+function requestQuit() {
+    if (!busy) {
+        quitting = true;
+        app.quit();
+        return;
+    }
+    if (quitConfirmation)
+        return;
+    quitConfirmation = true;
+    confirm('Quit during an operation?',
+        'The current operation may be interrupted or left incomplete. Running Windows applications are not intentionally stopped.', 'Quit')
+        .then(accepted => {
+            quitConfirmation = false;
+            if (accepted) {
+                quitting = true;
+                app.quit();
+            }
+        });
+}
+
+function trayAvailability(available) {
+    if (available && !trayHeld) {
+        app.hold();
+        trayHeld = true;
+        report('Tray icon available. Closing the window keeps the launcher running.');
+    } else if (!available) {
+        if (!quitting && window && !window.get_visible())
+            window.present();
+        if (trayHeld) {
+            trayHeld = false;
+            app.release();
+        }
+        if (!quitting && launcher.settings.trayEnabled)
+            report('No tray host is available. The window will remain open; enable a StatusNotifier/AppIndicator extension.');
+    }
+}
+
+function enableTray() {
+    if (tray)
+        return;
+    const instance = new Tray(launcherIconName(), () => window.present(), trayAvailability, error => {
+        console.error(error);
+        report(error);
+        notifyWhenHidden('Linux WoW Launcher tray', error);
+    });
+    tray = instance;
+    try {
+        updateTrayMenu();
+        instance.start();
+    } catch (error) {
+        tray = null;
+        instance.stop();
+        throw error;
+    }
+}
+
+function disableTray() {
+    if (tray) {
+        const instance = tray;
+        tray = null;
+        instance.stop();
+    }
+}
+
+function updateTrayMenu() {
+    if (!tray)
+        return;
+    const allowed = !preview && !busy && !checkingUpdates;
+    const gameKinds = new Map([['wow', wowEditionLabel('wow')], ['forever', wowEditionLabel('forever')]]);
+    for (const variant of launcher.wowVariants()) {
+        if (launcher.settings.showTestClients === true || !isWowTestClient(variant.kind, variant.executable))
+            gameKinds.set(variant.kind, variant.label);
+    }
+    const companionKinds = [['archon', 'Archon', Boolean(launcher.archonExe())],
+        ...launcher.curseforge.modes().map(mode =>
+            [`curseforge-${mode.id}`, `CurseForge (${mode.label})`, Boolean(launcher.curseforge.executable(mode.id))])];
+    const launchItems = [{
+        key: 'battlenet', label: 'Battle.net', enabled: allowed && Boolean(launcher.battleNetExe()),
+        action: () => perform(openBattleNet, 'Launch Battle.net'),
+    }];
+    const stopItems = [{
+        key: 'battlenet', label: 'Battle.net', enabled: allowed && Boolean(launcher.battleNetExe()),
+        action: () => perform(stopBattleNetAction, 'Force stop Battle.net'),
+    }];
+    for (const [kind, label] of gameKinds) {
+        launchItems.push({key: kind, label, enabled: allowed && !gameDetectionError,
+            action: () => perform(() => launch(kind), `Launch ${label}`)});
+        stopItems.push({key: kind, label, enabled: allowed && !gameDetectionError && Boolean(launcher.clientExe(kind)),
+            action: () => perform(() => stopGameAction(kind), `Force stop ${label}`)});
+    }
+    for (const [kind, label, installed] of companionKinds) {
+        launchItems.push({key: kind, label, enabled: allowed && installed,
+            action: () => perform(() => launch(kind), `Launch ${label}`)});
+        stopItems.push({key: kind, label, enabled: allowed && installed,
+            action: () => perform(() => stopCompanionAction(kind, label), `Force stop ${label}`)});
+    }
+    tray.setMenu([
+        {key: 'open', label: 'Open Linux WoW Launcher', action: () => window.present()},
+        {key: 'launch', label: 'Launch', children: launchItems},
+        {key: 'stop', label: 'Force Stop...', children: stopItems},
+        {key: 'updates', label: 'Check for updates', enabled: allowed,
+            action: () => app.lookup_action('check-updates').activate(null)},
+        {key: 'quit', label: 'Quit Linux WoW Launcher', action: requestQuit},
+    ]);
 }
 
 function refresh() {
@@ -214,6 +338,7 @@ function refresh() {
     driverUpdateButton?.set_sensitive(!preview && !busy && !running.size && !runningGames.size &&
         !runningBattleNet.length && !checkingUpdates && Boolean(driverCheck?.plan));
     updateApplicationImages();
+    updateTrayMenu();
 }
 
 function updateApplicationImages() {
@@ -521,6 +646,7 @@ async function perform(operation, label = 'Working') {
     } catch (error) {
         console.error(error.message);
         report(`Error: ${error.message}`);
+        notifyWhenHidden('Linux WoW Launcher', error.message);
     } finally {
         if (statusRevision === startingRevision)
             report('Ready.');
@@ -530,21 +656,30 @@ async function perform(operation, label = 'Working') {
     }
 }
 
-async function launch(kind) {
-    if (isWowKind(kind)) {
-        if (gameIsRunning(kind))
-            return;
-        if (!await ensureGameForLaunch(kind) || gameIsRunning(kind))
-            return;
+function spawnManaged(label, {argv, options}, notifyOnExit = true) {
+    if (!window) {
+        const process = startProcess(argv, {...options, inheritOutput: true});
+        return new Promise((resolve, reject) => {
+            process.wait_check_async(null, (source, result) => {
+                try {
+                    source.wait_check_finish(result);
+                    resolve();
+                } catch (error) {
+                    reject(new Error(`${label}: ${error.message}`));
+                }
+            });
+        });
     }
-    const {argv, options} = await launcher.prepareKind(kind);
     const process = startProcess(argv, options);
     running.add(process);
-    report(`Started ${kind}.${['curseforge-native', 'curseforge-appimage'].includes(kind) ? '' : ' First launch may download the Steam runtime.'}`);
     app.hold();
-    finishProcess(process).then(() => reportBackground(`${kind} closed.`), error => {
+    finishProcess(process).then(() => {
+        if (notifyOnExit)
+            reportBackground(`${label} process closed.`);
+    }, error => {
         console.error(error.message);
-        reportBackground(`Error: ${error.message}`);
+        reportBackground(`${label}: ${error.message}`);
+        notifyWhenHidden(`${label} failed`, error.message);
     }).then(() => {
         launcher.shortcuts();
         refresh();
@@ -558,36 +693,131 @@ async function launch(kind) {
     });
 }
 
+function notifyHeadless(message) {
+    console.error(message);
+    const notification = new Gio.Notification();
+    notification.set_title('Linux WoW Launcher');
+    notification.set_body(message);
+    app.register(null);
+    app.send_notification('launch-warning', notification);
+}
+
+async function launchGame(kind, direct = false) {
+    if (gameIsRunning(kind) || !await ensureGameForLaunch(kind) || gameIsRunning(kind))
+        return;
+    if (!direct && !launcher.battleNetExe()) {
+        if (!await confirm('Install Battle.net first?',
+            'Battle.net is required to launch this game. Its Windows installer, Proton and UMU will be downloaded if missing. Missing system libraries require separate confirmation and authorization.', 'Install Battle.net')) {
+            report('Launch cancelled. Battle.net installation was not authorized.');
+            return;
+        }
+        await launcher.installBattleNet();
+    }
+    const prepared = direct ? await launcher.prepareKind(kind) : await launcher.prepareBattleNetGame(kind);
+    if (gameIsRunning(kind))
+        return;
+    const warnings = [];
+    if (launcher.settings.launchCompanions === true) {
+        for (const name of ['Archon', 'CurseForge']) {
+            try {
+                const companion = name === 'Archon' ? 'archon' : `curseforge-${launcher.companionCurseforgeMode()}`;
+                const completion = spawnManaged(name, await launcher.prepareKind(companion));
+                completion?.catch(error => notifyHeadless(`${name} could not start: ${error.message}`));
+            } catch (error) {
+                const message = `${name} could not start: ${error.message}`;
+                console.error(message);
+                warnings.push(message);
+            }
+        }
+    }
+    const completion = spawnManaged(direct ? wowEditionLabel(kind) : 'Battle.net', prepared, direct);
+    const message = direct ? `Started ${wowEditionLabel(kind)} directly.` :
+        prepared.manual ? `In Battle.net, select ${wowEditionLabel(kind)} and press Play.` :
+            `Requested ${wowEditionLabel(kind)} from Battle.net. Sign in or press Play there if it does not start.`;
+    report([message, ...warnings].join('\n'));
+    if (!window && (warnings.length || prepared.manual))
+        notifyHeadless([prepared.manual ? message : '', ...warnings].filter(Boolean).join('\n'));
+    else if (warnings.length || prepared.manual)
+        notifyWhenHidden('Linux WoW Launcher', [prepared.manual ? message : '', ...warnings].filter(Boolean).join('\n'));
+    if (completion)
+        await completion;
+}
+
+async function launch(kind, direct = false) {
+    if (isWowKind(kind))
+        return launchGame(kind, direct);
+    spawnManaged(kind, await launcher.prepareKind(kind));
+    report(`Started ${kind}.${['curseforge-native', 'curseforge-appimage'].includes(kind) ? '' : ' First launch may download the Steam runtime.'}`);
+}
+
 function gameIsRunning(kind) {
     if (!launcher.runningGames().get(kind)?.length)
         return false;
     report(`${wowEditionLabel(kind)} is already running.`);
+    notifyWhenHidden('Linux WoW Launcher', `${wowEditionLabel(kind)} is already running.`);
     return true;
 }
 
-async function gameAction(kind) {
+async function stopGameAction(kind) {
     const processes = launcher.runningGames().get(kind) ?? [];
-    if (processes.length) {
-        if (await confirm(`Force stop ${wowEditionLabel(kind)}?`,
-            'The selected game processes will be terminated immediately. Unsaved progress or settings may be lost. Battle.net and other games will not be stopped.', 'Force Stop'))
-            await launcher.stopGame(kind, processes);
-        else
-            report('Force stop cancelled. No processes were stopped.');
-        checkRunningGames();
+    if (!processes.length) {
+        const message = `${wowEditionLabel(kind)} is not running.`;
+        report(message);
+        notifyWhenHidden('Linux WoW Launcher', message);
         return;
     }
-    await launch(kind);
+    if (await confirm(`Force stop ${wowEditionLabel(kind)}?`,
+        'The selected game processes will be terminated immediately. Unsaved progress or settings may be lost. Battle.net and other games will not be stopped.', 'Force Stop'))
+        await launcher.stopGame(kind, processes);
+    else
+        report('Force stop cancelled. No processes were stopped.');
+    checkRunningGames();
+}
+
+async function gameAction(kind) {
+    if (launcher.runningGames().get(kind)?.length)
+        await stopGameAction(kind);
+    else
+        await launch(kind);
+}
+
+async function stopBattleNetAction() {
+    const processes = launcher.runningBattleNet();
+    if (!processes.length) {
+        report('Battle.net is not running.');
+        notifyWhenHidden('Linux WoW Launcher', 'Battle.net is not running.');
+        return;
+    }
+    if (await confirm('Force stop Battle.net?',
+        'Battle.net and its Agent processes in this launcher’s Proton prefix will be terminated immediately. Downloads or updates may be interrupted. Games will not be stopped.', 'Force Stop'))
+        await launcher.stopBattleNet(processes);
+    else
+        report('Force stop cancelled. No processes were stopped.');
+    checkRunningGames();
+}
+
+async function stopCompanionAction(kind, label) {
+    const processes = launcher.runningCompanion(kind);
+    if (!processes.length) {
+        report(`${label} is not running.`);
+        notifyWhenHidden('Linux WoW Launcher', `${label} is not running.`);
+        return;
+    }
+    if (await confirm(`Force stop ${label}?`,
+        'The detected processes will be terminated immediately. Unsaved changes or addon updates may be lost.', 'Force Stop'))
+        await launcher.stopCompanion(kind, processes);
+    else
+        report('Force stop cancelled. No processes were stopped.');
+}
+
+async function openBattleNet() {
+    spawnManaged('Battle.net', await launcher.prepareBattleNetGame('wow', {openOnly: true}), false);
+    report('Opened Battle.net.');
 }
 
 async function battleNetAction() {
-    const processes = launcher.runningBattleNet();
-    if (processes.length) {
-        if (await confirm('Force stop Battle.net?',
-            'Battle.net and its Agent processes in this launcher’s Proton prefix will be terminated immediately. Downloads or updates may be interrupted. Games will not be stopped.', 'Force Stop'))
-            await launcher.stopBattleNet(processes);
-        else
-            report('Force stop cancelled. No processes were stopped.');
-        checkRunningGames();
+    if (launcher.runningBattleNet().length) {
+        await stopBattleNetAction();
         return;
     }
     if (launcher.battleNetExe())
@@ -598,6 +828,8 @@ async function battleNetAction() {
 
 function chooseGameSetup(kind) {
     Gtk.init();
+    if (window && !window.get_visible())
+        window.present();
     const dialog = new Gtk.MessageDialog({
         transient_for: window ?? null, modal: true, message_type: Gtk.MessageType.QUESTION,
         text: `${wowEditionLabel(kind)} is not installed or located`,
@@ -616,7 +848,10 @@ function chooseGameSetup(kind) {
     });
 }
 
-function ensureGameForLaunch(kind, openBattleNet = () => launch('battlenet')) {
+function ensureGameForLaunch(kind, openBattleNet = async () => {
+    const completion = spawnManaged('Battle.net', await launcher.prepareBattleNetGame(kind, {openOnly: true}), false);
+    completion?.catch(error => notifyHeadless(error.message));
+}) {
     return launcher.ensureGameForLaunch(kind, {
         choose: chooseGameSetup,
         locate: locateOrMove,
@@ -946,6 +1181,7 @@ function menus() {
     for (const [kind, label] of [['wow', 'WoW'], ['forever', 'WoW Forever']]) {
         const game = new Gio.Menu();
         games[kind] = game;
+        add(game, `direct-${kind}`, 'Launch directly (Proton)', () => launch(kind, true), null, false);
         add(game, `select-${kind}`, `Select ${label} .exe...`, () => chooseClient(kind), null, false);
         add(game, `backup-${kind}`, `Back up ${label} settings`, async () => {
             await launcher.backupWowSettings(kind);
@@ -957,6 +1193,18 @@ function menus() {
                 `Folder: ${root}\n\nALL contents of this folder will be deleted, including shared Data, every edition, settings and addons. Back up settings first if needed. Stored settings backups outside this folder are kept. Use Battle.net to install the game again.`, 'Delete files'))
                 await launcher.deleteWowFiles(kind, root);
         }, kind);
+    }
+    const variants = {};
+    for (const id of ['retail', 'forever', 'classic', 'other', 'test']) {
+        const game = new Gio.Menu();
+        variants[id] = game;
+        add(game, `direct-${id}-edition`, 'Launch directly (Proton)', () => {
+            const group = variantGroups.find(entry => entry.id === id);
+            const kind = group?.kinds[group.dropdown.get_selected()];
+            if (!kind)
+                throw new Error('Select an installed edition first.');
+            return launch(kind, true);
+        }, null, false);
     }
     const curseforge = new Gio.Menu();
     add(curseforge, 'locate-curseforge', 'Locate Windows CurseForge...', chooseCurseForge, null, false);
@@ -998,7 +1246,7 @@ function menus() {
     const removal = new Gio.Menu();
     add(removal, 'uninstall', 'Uninstall Linux WoW Launcher...', uninstall);
     application.append_section(null, removal);
-    return {battleNet, games, curseforge, application};
+    return {battleNet, games, variants, curseforge, application};
 }
 
 function menuButton(model, tooltip, icon = 'view-more-symbolic') {
@@ -1094,7 +1342,7 @@ function setButtonLabel(widget, label) {
     widget.update_property([Gtk.AccessibleProperty.LABEL], [label]);
 }
 
-function variantRow(id, label) {
+function variantRow(id, label, menu) {
     const group = {id, kinds: []};
     const {row, labels, actions} = actionRow(label, null, 'applications-games-symbolic',
         () => group.kinds[group.dropdown.get_selected()]);
@@ -1109,6 +1357,8 @@ function variantRow(id, label) {
         updateApplicationImages();
     });
     actions.append(group.button);
+    group.menu = menuButton(menu, `${label} actions`);
+    actions.append(group.menu);
     variantGroups.push(group);
     return row;
 }
@@ -1250,10 +1500,11 @@ app.connect('activate', () => {
         gameMenus[kind] = menuButton(menuModels.games[kind], `${label} actions`);
         actions.append(gameMenus[kind]);
         gameBox.append(row);
-        gameBox.append(variantRow(kind === 'wow' ? 'retail' : 'forever', `${label} editions`));
+        const group = kind === 'wow' ? 'retail' : 'forever';
+        gameBox.append(variantRow(group, `${label} editions`, menuModels.variants[group]));
     }
-    gameBox.append(variantRow('classic', 'Classic'));
-    gameBox.append(variantRow('other', 'Other editions'));
+    gameBox.append(variantRow('classic', 'Classic', menuModels.variants.classic));
+    gameBox.append(variantRow('other', 'Other editions', menuModels.variants.other));
     testClientsSwitch = new Gtk.Switch({active: launcher.settings.showTestClients === true, valign: Gtk.Align.CENTER});
     testClientsSwitch.update_property([Gtk.AccessibleProperty.LABEL], ['Show PTR / Beta clients']);
     testClientsSwitch.connect('notify::active', () => {
@@ -1275,7 +1526,7 @@ app.connect('activate', () => {
     const testClientsRow = actionRow('Test clients', 'Show installed PTR and Beta editions.', 'applications-games-symbolic');
     testClientsRow.actions.append(testClientsSwitch);
     gameBox.append(testClientsRow.row);
-    gameBox.append(variantRow('test', 'PTR / Beta'));
+    gameBox.append(variantRow('test', 'PTR / Beta', menuModels.variants.test));
     box.append(gameFrame);
     const externalSection = preferencesGroup('External Apps', 'Addons and companion tools for your WoW installation.');
     const externalApps = externalSection.group;
@@ -1288,7 +1539,31 @@ app.connect('activate', () => {
     curseforgeModes = launcher.curseforge.modes();
     curseforgeDropdown = Gtk.DropDown.new_from_strings(curseforgeModes.map(mode => mode.label));
     curseforgeDropdown.update_property([Gtk.AccessibleProperty.LABEL], ['CurseForge version']);
-    curseforgeDropdown.connect('notify::selected', () => refresh());
+    const savedCurseforgeMode = curseforgeModes.findIndex(mode => mode.id === launcher.settings.curseforgeMode);
+    if (savedCurseforgeMode >= 0)
+        curseforgeDropdown.set_selected(savedCurseforgeMode);
+    else if (launcher.settings.curseforgeMode) {
+        report(`The saved CurseForge version is unavailable; using ${curseforgeModes[0].label}.`);
+        launcher.setCurseforgeMode(curseforgeModes[0].id);
+    }
+    curseforgeDropdown.connect('notify::selected', () => {
+        if (restoringCurseforgeMode)
+            return;
+        const mode = curseforgeModes[curseforgeDropdown.get_selected()];
+        if (!mode || mode.id === (launcher.settings.curseforgeMode ?? curseforgeModes[0].id))
+            return;
+        try {
+            launcher.setCurseforgeMode(mode.id);
+        } catch (error) {
+            console.error(error.message);
+            report(`Could not save the CurseForge version: ${error.message}`);
+            restoringCurseforgeMode = true;
+            const previous = curseforgeModes.findIndex(mode => mode.id === launcher.settings.curseforgeMode);
+            curseforgeDropdown.set_selected(previous >= 0 ? previous : 0);
+            restoringCurseforgeMode = false;
+        }
+        refresh();
+    });
     curseforgeLabels.append(curseforgeDropdown);
     curseforgeActions.append(button('Install', installCurseForge));
     curseforgeLaunchButton = button('Launch', () => launch(`curseforge-${curseforgeModes[curseforgeDropdown.get_selected()].id}`));
@@ -1301,7 +1576,58 @@ app.connect('activate', () => {
     archonActions.append(button('Install / update', () => launcher.installArchon()));
     archonActions.append(button('Launch', () => launch('archon'), 'archon'));
     externalBox.append(archonRow);
+    const companions = actionRow('Start companions with games',
+        'Start Archon and the selected CurseForge version before launching a game.', 'applications-utilities-symbolic');
+    const companionsSwitch = new Gtk.Switch({active: launcher.settings.launchCompanions === true, valign: Gtk.Align.CENTER});
+    companionsSwitch.update_property([Gtk.AccessibleProperty.LABEL], ['Start companions with games']);
+    companionsSwitch.connect('notify::active', () => {
+        if (restoringCompanions || companionsSwitch.get_active() === (launcher.settings.launchCompanions === true))
+            return;
+        try {
+            launcher.setCompanionLaunch(companionsSwitch.get_active());
+        } catch (error) {
+            console.error(error.message);
+            report(`Could not save the companion launch setting: ${error.message}`);
+            restoringCompanions = true;
+            companionsSwitch.set_active(launcher.settings.launchCompanions === true);
+            restoringCompanions = false;
+        }
+    });
+    controls.push(companionsSwitch);
+    companions.actions.append(companionsSwitch);
+    externalBox.append(companions.row);
     box.append(externalApps);
+    const applicationSettings = preferencesGroup('Application', 'Optional background behavior.');
+    const trayRow = actionRow('Keep running in the tray',
+        'Closing the window keeps the launcher running when a tray host is available.', 'preferences-system-symbolic');
+    const traySwitch = new Gtk.Switch({active: launcher.settings.trayEnabled === true, valign: Gtk.Align.CENTER});
+    traySwitch.update_property([Gtk.AccessibleProperty.LABEL], ['Keep running in the tray']);
+    traySwitch.connect('notify::active', () => {
+        const enabled = traySwitch.get_active();
+        if (restoringTray || enabled === (launcher.settings.trayEnabled === true))
+            return;
+        try {
+            if (enabled)
+                enableTray();
+            launcher.setTrayEnabled(enabled);
+            if (!enabled)
+                disableTray();
+            else
+                report('Waiting for a tray host. Closing the window quits until the tray icon is available.');
+        } catch (error) {
+            if (enabled)
+                disableTray();
+            console.error(error.message);
+            report(`Could not change the tray setting: ${error.message}`);
+            restoringTray = true;
+            traySwitch.set_active(launcher.settings.trayEnabled === true);
+            restoringTray = false;
+        }
+    });
+    controls.push(traySwitch);
+    trayRow.actions.append(traySwitch);
+    applicationSettings.list.append(trayRow.row);
+    box.append(applicationSettings.group);
     launcherNotice = updateNotice(updateLauncher, 'launcher');
     launcherUpdateButton = launcherNotice.action;
     box.append(launcherNotice.bar);
@@ -1334,24 +1660,29 @@ app.connect('activate', () => {
     layout.append(footer);
     window.set_child(layout);
     window.connect('close-request', () => {
-        if (busy) {
-            if (!quitConfirmation) {
-                quitConfirmation = true;
-                confirm('Quit during an operation?',
-                    'The current operation may be interrupted or left incomplete. Running Windows applications are not intentionally stopped.', 'Quit')
-                    .then(accepted => {
-                        quitConfirmation = false;
-                        if (accepted)
-                            app.quit();
-                    });
-            }
+        if (tray?.ready) {
+            window.set_visible(false);
             return true;
         }
+        if (busy) {
+            requestQuit();
+            return true;
+        }
+        quitting = true;
         app.quit();
         return false;
     });
     refresh();
     window.present();
+    if (!preview && !smokeTest && launcher.settings.trayEnabled === true) {
+        try {
+            enableTray();
+            report('Waiting for a tray host. Closing the window quits until the tray icon is available.');
+        } catch (error) {
+            console.error(error.message);
+            report(`Could not start the tray icon: ${error.message}`);
+        }
+    }
     if (!preview && !smokeTest) {
         try {
             launcher.shortcuts();
@@ -1382,7 +1713,9 @@ app.connect('activate', () => {
                     !section.list.get_show_separators() || section.list.get_row_at_index(0).get_activatable())
                     throw new Error('Preferences lists must separate rows and leave keyboard focus to their controls.');
             }
-            for (const name of ['install-battlenet', 'launch-battlenet', 'reset-battlenet', 'reinstall-battlenet', 'select-wow', 'select-forever',
+            for (const name of ['install-battlenet', 'launch-battlenet', 'reset-battlenet', 'reinstall-battlenet', 'direct-wow', 'direct-forever',
+                'direct-retail-edition', 'direct-forever-edition', 'direct-classic-edition', 'direct-other-edition', 'direct-test-edition',
+                'select-wow', 'select-forever',
                 'backup-wow', 'restore-wow', 'delete-wow', 'backup-forever', 'restore-forever', 'delete-forever',
                 'locate-curseforge', 'recreate-shortcuts', 'uninstall', 'check-updates']) {
                 if (!app.lookup_action(name))
@@ -1402,8 +1735,8 @@ app.connect('activate', () => {
             };
             for (const [widget, expected, parent] of [
                 [battleNetMenu, ['install-battlenet', 'launch-battlenet', 'reset-battlenet', 'reinstall-battlenet'], battleNetRow],
-                [gameMenus.wow, ['select-wow', 'backup-wow', 'restore-wow', 'delete-wow'], gameRows.wow],
-                [gameMenus.forever, ['select-forever', 'backup-forever', 'restore-forever', 'delete-forever'], gameRows.forever],
+                [gameMenus.wow, ['direct-wow', 'select-wow', 'backup-wow', 'restore-wow', 'delete-wow'], gameRows.wow],
+                [gameMenus.forever, ['direct-forever', 'select-forever', 'backup-forever', 'restore-forever', 'delete-forever'], gameRows.forever],
                 [curseforgeMenu, ['locate-curseforge'], curseforgeRow],
                 [applicationMenu, ['recreate-shortcuts', 'check-updates', 'show-update-details', 'uninstall'], header],
             ]) {
@@ -1415,7 +1748,56 @@ app.connect('activate', () => {
                     throw new Error(`${widget.get_tooltip_text()} did not open.`);
                 widget.popdown();
             }
+            for (const group of variantGroups) {
+                if (menuActions(group.menu.get_menu_model()).join() !== `app.direct-${group.id}-edition`)
+                    throw new Error(`${group.id} editions must offer a direct launch action.`);
+            }
             if (!preview) {
+                const originalSetTray = launcher.setTrayEnabled;
+                const previousTraySetting = launcher.settings.trayEnabled;
+                let trayStopped = false;
+                try {
+                    launcher.setTrayEnabled = enabled => { launcher.settings.trayEnabled = enabled; };
+                    tray = {ready: false, setMenu() {}, stop() { trayStopped = true; }};
+                    traySwitch.set_active(true);
+                    if (launcher.settings.trayEnabled !== true)
+                        throw new Error('The tray switch must persist the enabled state.');
+                    traySwitch.set_active(false);
+                    if (!trayStopped || launcher.settings.trayEnabled !== false || tray)
+                        throw new Error('Disabling tray mode must remove the tray item.');
+                } finally {
+                    tray = null;
+                    launcher.setTrayEnabled = originalSetTray;
+                    if (previousTraySetting === undefined)
+                        delete launcher.settings.trayEnabled;
+                    else
+                        launcher.settings.trayEnabled = previousTraySetting;
+                    restoringTray = true;
+                    traySwitch.set_active(previousTraySetting === true);
+                    restoringTray = false;
+                }
+                const originalSetCompanions = launcher.setCompanionLaunch;
+                const previousCompanions = launcher.settings.launchCompanions;
+                try {
+                    launcher.setCompanionLaunch = enabled => { launcher.settings.launchCompanions = enabled; };
+                    companionsSwitch.set_active(true);
+                    if (launcher.settings.launchCompanions !== true)
+                        throw new Error('The companion switch must enable companion launches.');
+                    companionsSwitch.set_active(false);
+                    launcher.setCompanionLaunch = () => { throw new Error('simulated preference failure'); };
+                    companionsSwitch.set_active(true);
+                    if (companionsSwitch.get_active() || launcher.settings.launchCompanions !== false)
+                        throw new Error('A failed companion preference change must restore the switch.');
+                } finally {
+                    launcher.setCompanionLaunch = originalSetCompanions;
+                    if (previousCompanions === undefined)
+                        delete launcher.settings.launchCompanions;
+                    else
+                        launcher.settings.launchCompanions = previousCompanions;
+                    restoringCompanions = true;
+                    companionsSwitch.set_active(previousCompanions === true);
+                    restoringCompanions = false;
+                }
                 const originalBattleNetExe = launcher.battleNetExe;
                 launcher.battleNetExe = () => null;
                 refresh();
@@ -1622,6 +2004,14 @@ app.connect('activate', () => {
                             maintenanceActions.some(([action]) => action.get_enabled()) ||
                             itemActions.some(action => action.get_enabled()) || checkUpdatesAction.get_enabled())
                             throw new Error('Processing must show progress and disable every interactive area.');
+                        tray = {ready: true, setMenu() {}};
+                        window.emit('close-request');
+                        if (window.get_visible() || !busy)
+                            throw new Error('Closing with an available tray must hide the window without quitting an operation.');
+                        trayAvailability(false);
+                        if (!window.get_visible())
+                            throw new Error('Losing the tray host must restore a hidden window.');
+                        tray = null;
                         window.emit('close-request');
                         await idle();
                         const quitWindows = Gtk.Window.get_toplevels();
@@ -1635,6 +2025,7 @@ app.connect('activate', () => {
                             throw new Error('Cancelling quit must keep the active operation and window open.');
                         const originalQuit = app.quit;
                         let quitRequested = false;
+                        const previousQuitting = quitting;
                         try {
                             app.quit = () => { quitRequested = true; };
                             window.emit('close-request');
@@ -1651,6 +2042,7 @@ app.connect('activate', () => {
                                 throw new Error('Confirming quit must terminate the launcher even during an operation.');
                         } finally {
                             app.quit = originalQuit;
+                            quitting = previousQuitting;
                         }
                         let overlapping = false;
                         await perform(() => { overlapping = true; });
@@ -1680,6 +2072,30 @@ app.connect('activate', () => {
                             return Array.from({length: windows.get_n_items()}, (_, index) => windows.get_item(index))
                                 .find(item => item instanceof Gtk.MessageDialog && item.text === text);
                         };
+                        const originalRunningCompanion = launcher.runningCompanion;
+                        const originalStopCompanion = launcher.stopCompanion;
+                        let companionStops = 0;
+                        try {
+                            launcher.runningCompanion = () => [{pid: 303, startTime: '100'}];
+                            launcher.stopCompanion = async (kind, processes) => {
+                                if (kind !== 'archon' || processes[0].pid !== 303)
+                                    throw new Error('Force stop selected the wrong companion.');
+                                companionStops++;
+                            };
+                            const cancelCompanion = stopCompanionAction('archon', 'Archon');
+                            await idle();
+                            messageDialog('Force stop Archon?').response(Gtk.ResponseType.CANCEL);
+                            await cancelCompanion;
+                            const acceptCompanion = stopCompanionAction('archon', 'Archon');
+                            await idle();
+                            messageDialog('Force stop Archon?').response(Gtk.ResponseType.ACCEPT);
+                            await acceptCompanion;
+                            if (companionStops !== 1)
+                                throw new Error('Companion force stop must require confirmation.');
+                        } finally {
+                            launcher.runningCompanion = originalRunningCompanion;
+                            launcher.stopCompanion = originalStopCompanion;
+                        }
                         let battleNetProcesses = [{pid: 202, name: 'battle.net.exe', startTime: '100'}];
                         let battleNetStops = 0;
                         launcher.runningBattleNet = () => battleNetProcesses;
@@ -1742,6 +2158,53 @@ app.connect('activate', () => {
                             launcher.prepareKind = originalPrepareKind;
                             gameFixture.delete('wow');
                         }
+                        const originalPrepareBattleGame = launcher.prepareBattleNetGame;
+                        const originalCompanionMode = launcher.companionCurseforgeMode;
+                        const originalSpawnManaged = spawnManaged;
+                        const originalCompanions = launcher.settings.launchCompanions;
+                        const originalGameBattleExe = launcher.battleNetExe;
+                        try {
+                            const starts = [];
+                            launcher.settings.launchCompanions = true;
+                            launcher.battleNetExe = () => '/fixture/Battle.net.exe';
+                            launcher.ensureGameForLaunch = async () => true;
+                            launcher.companionCurseforgeMode = () => 'appimage';
+                            launcher.prepareKind = async kind => ({kind});
+                            launcher.prepareBattleNetGame = async kind => ({kind, manual: kind !== 'wow'});
+                            spawnManaged = (name, prepared) => { starts.push([name, prepared.kind]); };
+                            await launch('wow');
+                            if (starts.map(([name, kind]) => `${name}:${kind}`).join() !==
+                                'Archon:archon,CurseForge:curseforge-appimage,Battle.net:wow')
+                                throw new Error('Enabled companions must start before the Battle.net game request.');
+                            starts.length = 0;
+                            launcher.prepareKind = async kind => {
+                                if (kind === 'archon')
+                                    throw new Error('not installed');
+                                return {kind};
+                            };
+                            await launch('wow', true);
+                            if (starts.map(([name, kind]) => `${name}:${kind}`).join() !==
+                                'CurseForge:curseforge-appimage,World of Warcraft:wow' ||
+                                !status.get_label().includes('Archon could not start: not installed'))
+                                throw new Error('A missing companion must warn without blocking a direct launch.');
+                            starts.length = 0;
+                            launcher.settings.launchCompanions = false;
+                            await launch('wow-classic_era');
+                            if (starts.length !== 1 || starts[0][0] !== 'Battle.net' ||
+                                !status.get_label().includes('select WoW Classic Era and press Play'))
+                                throw new Error('Unsupported Battle.net editions must request manual selection.');
+                        } finally {
+                            launcher.ensureGameForLaunch = originalEnsureGame;
+                            launcher.prepareKind = originalPrepareKind;
+                            launcher.prepareBattleNetGame = originalPrepareBattleGame;
+                            launcher.companionCurseforgeMode = originalCompanionMode;
+                            launcher.battleNetExe = originalGameBattleExe;
+                            if (originalCompanions === undefined)
+                                delete launcher.settings.launchCompanions;
+                            else
+                                launcher.settings.launchCompanions = originalCompanions;
+                            spawnManaged = originalSpawnManaged;
+                        }
                         for (const [response, expected] of [[1001, 'locate'], [1002, 'install'], [Gtk.ResponseType.CANCEL, null]]) {
                             const setup = chooseGameSetup('forever');
                             await idle();
@@ -1800,6 +2263,26 @@ app.connect('activate', () => {
                             }, 'Nested update check');
                             if (progress.get_opacity() !== 0 || !applicationMenu.get_sensitive())
                                 throw new Error('Nested update checks must restore controls after the operation.');
+                            const originalSendNotification = app.send_notification;
+                            const sentNotifications = [];
+                            try {
+                                app.send_notification = id => sentNotifications.push(id);
+                                launcher.checkProtonUpdate = async () => notificationPreview('proton').proton;
+                                tray = {ready: true, setMenu() {}};
+                                window.hide();
+                                await checkUpdates();
+                                if (window.get_visible() || !sentNotifications.includes('proton-update'))
+                                    throw new Error('Hidden update checks must publish notifications without reopening the window.');
+                                app.lookup_action('show-proton-updates').activate(null);
+                                if (!window.get_visible())
+                                    throw new Error('Activating an update notification must reopen the window.');
+                                messageDialog('Proton-CachyOS updates').response(Gtk.ResponseType.CLOSE);
+                            } finally {
+                                window.present();
+                                tray = null;
+                                app.send_notification = originalSendNotification;
+                                notified.delete('proton-update');
+                            }
                         } finally {
                             launcher.selfUpdate.check = originalLauncherCheck;
                             launcher.checkProtonUpdate = originalProtonCheck;
@@ -1889,6 +2372,11 @@ app.connect('activate', () => {
     }
 });
 
+app.connect('shutdown', () => {
+    quitting = true;
+    disableTray();
+});
+
 if (args[0] === '--launch') {
     let failed = false;
     await Promise.resolve().then(async () => {
@@ -1896,17 +2384,12 @@ if (args[0] === '--launch') {
         launcher = backend;
         if (isWowKind(args[1])) {
             runningGames = backend.runningGames();
-            if (gameIsRunning(args[1]))
-                return;
-            if (!await ensureGameForLaunch(args[1], async () => {
-                const {argv, options} = await backend.prepareKind('battlenet');
-                await backend.run(argv, options);
-            }) || gameIsRunning(args[1]))
-                return;
+            await launch(args[1]);
+        } else {
+            const {argv, options} = await backend.prepareKind(args[1]);
+            await backend.run(argv, options);
+            backend.shortcuts();
         }
-        const {argv, options} = await backend.prepareKind(args[1]);
-        await backend.run(argv, options);
-        backend.shortcuts();
     }).catch(error => {
         failed = true;
         console.error(error.message);

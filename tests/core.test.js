@@ -6,7 +6,7 @@ const temporary = GLib.dir_make_tmp('linux-wow-launcher-tests-XXXXXX');
 GLib.setenv('XDG_DATA_HOME', `${temporary}/data`, true);
 GLib.setenv('XDG_CONFIG_HOME', `${temporary}/config`, true);
 const {Launcher, ROOT, APP_ID, exists, installLauncherDesktop, selectAsset, desktopQuote, readJson, writeJson,
-    isWowTestClient, wowEditionGroup} = await import('../src/core.js');
+    battleNetGameCode, isWowTestClient, wowEditionGroup} = await import('../src/core.js');
 const {distroById} = await import('../src/distros/index.js');
 const {CurseForge} = await import('../src/curseforge.js');
 const {extractWindowsIcon} = await import('../src/windows-icons.js');
@@ -407,6 +407,31 @@ await Promise.resolve().then(async () => {
     file(`${proc}/105/environ`, `WINEPREFIX=${externalPrefix}\0`);
     assert(processes.scan(gameExecutables).get('wow')?.some(process => process.pid === 105),
         'Games launched by another Wine prefix must use that process drive mappings');
+    const appImage = `${temporary}/CurseForge.AppImage`;
+    const otherAppImage = `${temporary}/other.AppImage`;
+    file(appImage);
+    file(otherAppImage);
+    processFixture(110, '/tmp/appimage/curseforge', temporary);
+    processFixture(111, '/tmp/appimage/curseforge', temporary);
+    processFixture(112, '/tmp/appimage/curseforge', temporary, '100', 'Z');
+    processFixture(113, '/tmp/game/Wow.exe', temporary);
+    file(`${proc}/110/environ`, `APPIMAGE=${appImage}\0`);
+    file(`${proc}/111/environ`, `APPIMAGE=${otherAppImage}\0`);
+    file(`${proc}/112/environ`, `APPIMAGE=${appImage}\0`);
+    file(`${proc}/113/environ`, `APPIMAGE=${appImage}\0`);
+    const appImageNames = new Set(['curseforge', 'curseforge.appimage']);
+    const appImageProcesses = processes.scanAppImage(appImage, appImageNames);
+    assert(appImageProcesses.map(process => process.pid).join() === '110',
+        'AppImage detection must match the installed image and exclude other images and zombies');
+    const appImageStops = [];
+    processFixture(110, '/tmp/appimage/curseforge', temporary, '200');
+    file(`${proc}/110/environ`, `APPIMAGE=${appImage}\0`);
+    assert(await processes.stopAppImage(appImage, appImageNames, appImageProcesses, async argv => appImageStops.push(argv)) === 0,
+        'AppImage force stop must not kill a reused PID');
+    const currentAppImage = processes.scanAppImage(appImage, appImageNames);
+    await processes.stopAppImage(appImage, appImageNames, currentAppImage, async argv => appImageStops.push(argv));
+    assert(appImageStops.length === 1 && appImageStops[0].join(' ') === 'kill -KILL 110',
+        'AppImage force stop must target only matching processes');
     throws(() => processes.inspect(0, new Set(['wow.exe'])), 'Invalid game process ID');
     processes.uid = -1;
     assert(!processes.scan(gameExecutables).size, 'Other users game processes must not be detected or stopped');
@@ -542,6 +567,32 @@ await Promise.resolve().then(async () => {
     await rejects(() => shared.prepareKind('battlenet'), 'still running');
     assert(GLib.file_get_contents(agentDatabasePath)[1].every((byte, index) => byte === agentDatabase[index]),
         'A live Battle.net prefix must not have its Agent registry changed');
+    file(`${sharedRoot}/_classic_/WowClassic.exe`, 'classic fixture');
+    assert(shared.clientExe('wow-classic') === `${sharedBridge}/_classic_/WowClassic.exe`,
+        'An additional installed edition must be discovered through the prefix bridge');
+    shared.battleNetExe = () => '/fixture/Battle.net.exe';
+    shared.runningBattleNet = () => [];
+    shared.registerBattleNetGames = () => {};
+    shared.prepareLaunch = async (executable, args) => ({argv: [executable, ...args], options: {}});
+    const retailRequest = await shared.prepareBattleNetGame('wow');
+    assert(retailRequest.argv[1] === '--exec=launch WoW' &&
+        Gio.File.new_for_path(sharedBridge).query_info('standard::symlink-target',
+            Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null).get_symlink_target() === sharedRoot &&
+        exists(`${sharedRetail}/Wow.exe`) && exists(`${sharedRoot}/_classic_/WowClassic.exe`),
+    'Mixed real and bridged paths to one install must launch without replacing game folders');
+    const mixed = new Launcher();
+    mixed.prefix = `${temporary}/mixed-prefix`;
+    const mixedRoot = `${mixed.prefix}/drive_c/Program Files (x86)/World of Warcraft`;
+    const mixedAlias = `${temporary}/mixed-alias`;
+    const separateForever = `${temporary}/separate-forever`;
+    file(`${mixedRoot}/_retail_/Wow.exe`, 'retail fixture');
+    file(`${separateForever}/Wow.exe`, 'forever fixture');
+    Gio.File.new_for_path(mixedAlias).make_symbolic_link(mixedRoot, null);
+    Gio.File.new_for_path(`${mixedRoot}/_forever_`).make_symbolic_link(separateForever, null);
+    mixed.settings = {wow: `${mixedAlias}/_retail_/Wow.exe`, forever: `${separateForever}/Wow.exe`};
+    mixed.configureArchon();
+    assert(exists(`${mixedRoot}/_retail_/Wow.exe`) && exists(`${mixedRoot}/_forever_/Wow.exe`),
+        'An existing client directory must be accepted when another path reaches the same directory');
     const unsafe = new Launcher();
     unsafe.prefix = `${temporary}/unsafe-prefix`;
     const unsafeBridge = `${unsafe.prefix}/drive_c/Program Files (x86)/World of Warcraft`;
@@ -749,6 +800,79 @@ await Promise.resolve().then(async () => {
     assert(prepared.options.env.WINEPREFIX === backend.prefix &&
         prepared.options.env.PROTONPATH === proton && prepared.options.env.PROTON_VERB === 'run',
     'UMU must use the managed prefix and chosen Proton without waiting for other prefix applications to exit');
+    const gameLaunch = new Launcher();
+    gameLaunch.battleNetExe = () => battle;
+    gameLaunch.configureArchon = () => {};
+    gameLaunch.ensureBattleNetRuntime = async () => {};
+    let registrations = 0;
+    gameLaunch.registerBattleNetGames = () => { registrations++; };
+    gameLaunch.runningBattleNet = () => [];
+    gameLaunch.prepareLaunch = async (executable, args) => ({argv: [executable, ...args], options: {}});
+    for (const [kind, code] of [['wow', 'WoW'], ['forever', 'WoWF'], ['wow-classic', 'WoWC']]) {
+        const request = await gameLaunch.prepareBattleNetGame(kind);
+        assert(battleNetGameCode(kind) === code && request.argv[1] === `--exec=launch ${code}` && !request.manual,
+            `${kind} must request its Battle.net game family`);
+    }
+    for (const kind of ['wow-classic_era', 'wow-classic_anniversary', 'wow-retail_ptr', 'wow-future']) {
+        const request = await gameLaunch.prepareBattleNetGame(kind);
+        assert(request.manual && request.argv.length === 1,
+            `${kind} must open Battle.net without requesting the wrong edition`);
+    }
+    assert(registrations === 7, 'A stopped Battle.net must register discovered games before launch');
+    gameLaunch.runningBattleNet = () => [{name: 'agent.exe'}];
+    await gameLaunch.prepareBattleNetGame('wow');
+    const openOnly = await gameLaunch.prepareBattleNetGame('wow', {openOnly: true});
+    assert(openOnly.manual && openOnly.argv.length === 1,
+        'Opening Battle.net for installation must not request an existing game');
+    assert(registrations === 7, 'A running Battle.net prefix must not have its registry modified');
+    gameLaunch.battleNetExe = () => null;
+    await rejects(() => gameLaunch.prepareBattleNetGame('wow'), 'Install Battle.net');
+    const companionSettings = new Launcher();
+    companionSettings.distro = () => distroById('arch');
+    companionSettings.setCurseforgeMode('windows');
+    companionSettings.setCompanionLaunch(true);
+    const restartedSettings = new Launcher();
+    restartedSettings.distro = () => distroById('arch');
+    assert(restartedSettings.settings.launchCompanions && restartedSettings.companionCurseforgeMode() === 'windows',
+        'Companion launch and selected CurseForge mode must survive restart');
+    throws(() => restartedSettings.setCurseforgeMode('invalid'), 'not supported');
+    companionSettings.setCompanionLaunch(false);
+    const repository = Gio.File.new_for_uri(import.meta.url).get_parent().get_parent();
+    const headlessFixture = `${temporary}/headless-launch.js`;
+    file(headlessFixture, `
+import {Launcher} from '${repository.get_child('src').get_child('core.js').get_uri()}';
+import GLib from 'gi://GLib';
+const prepared = [];
+const game = ARGV[1];
+Launcher.prototype.runningGames = () => new Map();
+Launcher.prototype.ensureGameForLaunch = async function () {
+    this.settings.launchCompanions = GLib.getenv('LWL_TEST_COMPANIONS') === 'true';
+    return true;
+};
+Launcher.prototype.battleNetExe = () => '/fixture/Battle.net.exe';
+Launcher.prototype.companionCurseforgeMode = () => 'appimage';
+Launcher.prototype.prepareKind = async kind => {
+    prepared.push(kind);
+    return {argv: ['/bin/true'], options: {}};
+};
+Launcher.prototype.prepareBattleNetGame = async kind => {
+    prepared.push('battle-' + kind);
+    return {argv: ['/bin/true'], options: {}, manual: false};
+};
+await import('${repository.get_child('src').get_child('main.js').get_uri()}');
+const expected = GLib.getenv('LWL_TEST_COMPANIONS') === 'true' ?
+    'battle-' + game + ',archon,curseforge-appimage' : 'battle-' + game;
+if (prepared.join() !== expected)
+    throw new Error('Desktop shortcut did not honor the companion setting.');
+`);
+    for (const game of ['wow', 'forever']) {
+        for (const enabled of ['true', 'false']) {
+            const headlessOutput = await backend.run(['gjs', '-m', headlessFixture, '--launch', game],
+                {env: {LWL_TEST_COMPANIONS: enabled}});
+            assert(headlessOutput.includes('from Battle.net'),
+                'Desktop shortcuts must use the Battle.net game launch flow');
+        }
+    }
     await rejects(() => backend.prepareLaunch('/not-installed.exe'), 'Executable not found');
     await rejects(() => backend.run(['sh', '-c', 'echo diagnostic; exit 7']), 'diagnostic');
 

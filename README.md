@@ -120,10 +120,22 @@ and updates but does not stop WoW. Both install and launch actions, along with
 reset and reinstall, remain available in the adjacent menu; **Launch** is
 disabled until Battle.net is installed and stopped.
 Closing the launcher during an operation asks for confirmation because the
-operation may be interrupted or left incomplete.
+operation may be interrupted or left incomplete, unless tray mode is active.
 
-Application-menu icons directly launch Battle.net, detected WoW editions and Archon
-through Proton, and installed CurseForge versions in their selected mode,
+Enable **Keep running in the tray** to keep the launcher running when its window is
+closed. The tray menu can reopen the window, launch installed apps, check for
+updates, or quit the launcher. Its **Force Stop** actions ask for confirmation
+and can interrupt updates or lose unsaved work. They target detected processes
+owned by your user and recheck process identity before stopping them.
+Scheduled update notifications continue while the window is hidden.
+
+Tray mode requires a desktop StatusNotifier/AppIndicator host. On GNOME, enable
+an AppIndicator extension (Ubuntu commonly includes one). If no host is
+available, closing the window quits normally; if the host disappears while the
+window is hidden, the window reopens so the launcher remains accessible.
+
+Application-menu icons launch detected WoW editions through Battle.net, Battle.net
+and Archon through Proton, and installed CurseForge versions in their selected mode,
 without first opening the launcher window. Use **Application menu >
 Recreate desktop icons** after installing games or deleting
 shortcuts. It recreates the launcher entry, installed-client entries and artwork.
@@ -133,9 +145,20 @@ Windows apps can start while Battle.net is open in the shared prefix.
 Game **Launch** buttons remain available when files are missing. They offer
 **Find existing files** or **Install via Battle.net**; installing Battle.net
 first requires confirmation, and missing system packages have their own
-authorization prompts. Existing games do not require Battle.net installation
-to launch directly. After installing a game through Battle.net, click Launch
+authorization prompts. Game **Launch** requests Retail, Forever or Classic from
+Battle.net, starting Battle.net if needed. If sign-in or a game update is needed,
+finish it in Battle.net. For Classic Era, Anniversary, PTR, beta and other editions,
+Battle.net opens so you can select the exact edition and press Play; its command
+line cannot reliably launch those editions. Each game's ellipsis menu also offers
+**Launch directly (Proton)**, which does not require Battle.net. After installing a game through Battle.net, click Launch
 again; use Find / locate if its files are outside the managed prefix.
+
+Enable **Start companions with games** to start Archon and the selected
+CurseForge installation before requesting a game launch, including direct
+launches and application-menu shortcuts. The game launch does not wait for
+addon updates. If a companion cannot start, the launcher warns and continues.
+CurseForge's app provides **Update All** in its interface; no documented
+command-line option for that action was found.
 
 The app checks for running selected games every two seconds, including games
 started outside this app. Their buttons change to **Force Stop**. Stopping
@@ -302,7 +325,7 @@ distro's tools. Close Windows applications before updating.
 
 ### Utilities and maintenance
 
-The menus beside Battle.net, Retail, Forever and CurseForge contain actions
+The menus beside Battle.net, WoW editions and CurseForge contain actions
 for those items. Application-wide actions are in the header's application menu:
 
 - **Reset Battle.net configs and state:** clears Battle.net user settings,

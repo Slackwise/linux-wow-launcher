@@ -7,7 +7,7 @@ import {CurseForge} from './curseforge.js';
 import {SelfUpdate} from './self-update.js';
 import {WindowsDrives} from './windows-drives.js';
 import {extractWindowsIcon} from './windows-icons.js';
-import {GameProcesses} from './game-processes.js';
+import {GameProcesses, identity as fileIdentity} from './game-processes.js';
 import {mergeBattleNetProductDatabases} from './battlenet-registration.js';
 
 export const APP_ID = 'io.github.Slackwise.LinuxWoWLauncher';
@@ -18,6 +18,7 @@ export const exists = filename => GLib.file_test(filename, GLib.FileTest.EXISTS)
 const directory = filename => GLib.file_test(filename, GLib.FileTest.IS_DIR);
 const editionFolder = name => /^_[a-z0-9][a-z0-9_]*_$/i.test(name);
 const BATTLE_NET_PROCESSES = new Set(['agent.exe', 'battle.net.exe', 'battle.net launcher.exe']);
+const CURSEFORGE_APPIMAGE_PROCESSES = new Set(['curseforge', 'curseforge.appimage']);
 
 function editionKind(folder) {
     if (!editionFolder(folder))
@@ -50,6 +51,10 @@ export function isWowTestClient(kind, executable) {
 }
 
 export const isWowKind = kind => kind === 'wow' || kind === 'forever' || /^wow-[a-z0-9][a-z0-9_]*$/.test(kind);
+
+export function battleNetGameCode(kind) {
+    return {wow: 'WoW', forever: 'WoWF', 'wow-classic': 'WoWC'}[kind] ?? null;
+}
 
 export function readJson(filename, fallback = {}) {
     if (!exists(filename))
@@ -200,9 +205,10 @@ export function stripBattleNetRegistry(contents) {
     }).join('');
 }
 
-export function startProcess(argv, {cwd, env = {}} = {}) {
+export function startProcess(argv, {cwd, env = {}, inheritOutput = false} = {}) {
     const launcher = new Gio.SubprocessLauncher({
-        flags: Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE,
+        flags: inheritOutput ? Gio.SubprocessFlags.NONE :
+            Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE,
     });
     if (cwd)
         launcher.set_cwd(cwd);
@@ -545,6 +551,34 @@ export class Launcher {
         }
     }
 
+    setCompanionLaunch(enabled) {
+        const settings = {...readJson(CONFIG), launchCompanions: enabled};
+        writeJson(CONFIG, settings);
+        this.settings = {...this.settings, ...settings};
+    }
+
+    setTrayEnabled(enabled) {
+        const settings = {...readJson(CONFIG), trayEnabled: enabled};
+        writeJson(CONFIG, settings);
+        this.settings = {...this.settings, ...settings};
+    }
+
+    setCurseforgeMode(mode) {
+        if (!this.curseforge.modes().some(option => option.id === mode))
+            throw new Error('This CurseForge installation type is not supported on this distro.');
+        const settings = {...readJson(CONFIG), curseforgeMode: mode};
+        writeJson(CONFIG, settings);
+        this.settings = {...this.settings, ...settings};
+    }
+
+    companionCurseforgeMode() {
+        const modes = this.curseforge.modes();
+        const selected = this.settings.curseforgeMode;
+        if (selected && !modes.some(mode => mode.id === selected))
+            throw new Error(`The selected CurseForge installation type is unavailable: ${selected}`);
+        return selected ?? modes[0].id;
+    }
+
     findWowExe(folder) {
         const name = this.children(folder).find(entry => /^(wow|wowclassic|wow-64|wowt|wowb|wowclassict|wowclassicb)\.exe$/i.test(entry));
         return name ? path(folder, name) : null;
@@ -585,6 +619,20 @@ export class Launcher {
             }
         }
         return this.prepareLaunch(executable);
+    }
+
+    async prepareBattleNetGame(kind, {openOnly = false} = {}) {
+        if (!isWowKind(kind))
+            throw new Error(`Unknown WoW edition: ${kind}`);
+        const executable = this.battleNetExe();
+        if (!executable)
+            throw new Error('Install Battle.net before launching games through it.');
+        this.configureArchon();
+        await this.ensureBattleNetRuntime();
+        if (!this.runningBattleNet().length)
+            this.registerBattleNetGames();
+        const code = openOnly ? null : battleNetGameCode(kind);
+        return {...await this.prepareLaunch(executable, code ? [`--exec=launch ${code}`] : []), manual: !code};
     }
 
     registerBattleNetGames() {
@@ -683,6 +731,37 @@ export class Launcher {
         const stopped = await this.gameProcesses.stop(executable, processes, argv => this.run(argv));
         this.report(stopped ? `${wowEditionLabel(kind)} force stopped. Unsaved progress may have been lost.` :
             'The game already exited or changed; no processes were stopped.');
+    }
+
+    companionExecutable(kind) {
+        if (kind === 'archon')
+            return this.archonExe();
+        if (kind.startsWith('curseforge-')) {
+            const mode = kind.slice('curseforge-'.length);
+            if (!this.curseforge.modes().some(option => option.id === mode))
+                throw new Error(`Unknown CurseForge installation type: ${mode}`);
+            return this.curseforge.executable(mode);
+        }
+        throw new Error(`Unknown companion application: ${kind}`);
+    }
+
+    runningCompanion(kind) {
+        const executable = this.companionExecutable(kind);
+        if (!executable)
+            return [];
+        return kind === 'curseforge-appimage' ? this.gameProcesses.scanAppImage(executable, CURSEFORGE_APPIMAGE_PROCESSES) :
+            this.gameProcesses.scan(new Map([[kind, executable]])).get(kind) ?? [];
+    }
+
+    async stopCompanion(kind, processes) {
+        const executable = this.companionExecutable(kind);
+        if (!executable)
+            throw new Error('The selected application changed. Refresh its location before stopping it.');
+        const run = argv => this.run(argv);
+        const stopped = kind === 'curseforge-appimage' ?
+            await this.gameProcesses.stopAppImage(executable, CURSEFORGE_APPIMAGE_PROCESSES, processes, run) :
+            await this.gameProcesses.stop(executable, processes, run);
+        this.report(stopped ? `${kind} force stopped.` : `${kind} already exited or changed; no processes were stopped.`);
     }
 
     async ensureGameForLaunch(kind, actions) {
@@ -1158,16 +1237,21 @@ export class Launcher {
         const kinds = new Set(['wow', 'forever', ...Object.keys(this.settings).filter(isWowKind),
             ...this.wowVariants().map(variant => variant.kind)]);
         const clients = [...kinds].map(kind => this.clientExe(kind)).filter(Boolean);
-        const roots = new Set(clients.map(executable => {
+        const roots = new Map();
+        for (const executable of clients) {
             const folder = GLib.path_get_dirname(executable);
-            return editionFolder(GLib.path_get_basename(folder)) ? GLib.path_get_dirname(folder) : folder;
-        }));
-        const sharedRoot = roots.size === 1 ? [...roots][0] : null;
+            const root = editionFolder(GLib.path_get_basename(folder)) ? GLib.path_get_dirname(folder) : folder;
+            const identity = fileIdentity(root);
+            if (!roots.has(identity))
+                roots.set(identity, root);
+        }
+        const sharedRoot = roots.size === 1 ? roots.values().next().value : null;
         const hasSharedInstall = sharedRoot && exists(path(sharedRoot, '.build.info')) &&
             directory(path(sharedRoot, 'Data'));
         const rootFile = Gio.File.new_for_path(rootLink);
         let rootOperation = null;
-        if (hasSharedInstall && sharedRoot !== rootLink) {
+        if (hasSharedInstall && sharedRoot !== rootLink &&
+            !(exists(rootLink) && fileIdentity(rootLink) === fileIdentity(sharedRoot))) {
             const type = rootFile.query_file_type(Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
             if (type === Gio.FileType.SYMBOLIC_LINK) {
                 const previous = rootFile.query_info('standard::symlink-target',
@@ -1210,7 +1294,7 @@ export class Launcher {
                     continue;
                 const target = GLib.path_get_dirname(executable);
                 const link = path(rootLink, kind === 'wow' ? '_retail_' : '_forever_');
-                if (target === link)
+                if (target === link || (directory(link) && fileIdentity(target) === fileIdentity(link)))
                     continue;
                 const file = Gio.File.new_for_path(link);
                 let previous = null;
