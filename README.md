@@ -87,6 +87,13 @@ with symbolic icons, contextual action menus, and a persistent progress area.
 It uses the current GTK theme, including dark and high-contrast themes, without
 requiring libadwaita. The window scrolls as more clients or update notices appear.
 
+Application rows use original icons extracted from user-installed Windows
+games and apps, including Battle.net's Proton-generated artwork. Icons and their
+index are retained in `shortcut-icons/` under the launcher's user-local data
+directory and reused offline. Selecting a client, installing an app, or choosing
+**Recreate desktop icons** refreshes the cache. Unavailable artwork uses a
+symbolic fallback; no vendor artwork is downloaded or bundled with the app.
+
 1. Open **Linux WoW Launcher** from the application menu.
 2. Click **Install** in the **Battle.net** section. The latest stable generic x86_64
    Proton-CachyOS SLR build and portable UMU are downloaded if absent.
@@ -423,5 +430,20 @@ The notification regression task uses a private D-Bus service: it verifies nativ
 payload delivery and UI behavior without showing real desktop toasts or changing
 system packages.
 
-Third-party applications retain their own licenses. See [LICENSE](LICENSE)
-for this repository's license.
+## Disclaimer
+
+Linux WoW Launcher is an unofficial community project. It is not affiliated with,
+endorsed by, or sponsored by Blizzard Entertainment or the developers of the
+other applications it supports.
+
+World of Warcraft, Battle.net, and other product names, trademarks, logos,
+artwork, and icons belong to their respective owners. References to these
+products identify compatible games and applications; they do not imply endorsement.
+Third-party applications and artwork retain their own licenses and are not
+covered by this repository's license. This disclaimer does not grant permission
+to use or redistribute third-party assets.
+
+Third-party UI and desktop shortcut icons come from user-installed software and are
+stored locally; they are not bundled in this project's releases.
+
+See [LICENSE](LICENSE) for this repository's license.

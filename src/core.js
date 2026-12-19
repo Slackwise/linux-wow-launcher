@@ -247,6 +247,9 @@ export class Launcher {
         this.findProgram = name => GLib.find_program_in_path(name);
         this.distro = () => detectDistro();
         this.settings = readJson(CONFIG);
+        this.iconCache = readJson(path(ROOT, 'shortcut-icons', 'icons.json'));
+        if (!this.iconCache || typeof this.iconCache !== 'object' || Array.isArray(this.iconCache))
+            throw new Error('Invalid local icon cache metadata.');
         this.proton = readJson(path(ROOT, 'proton.json'));
         this.prefix = path(ROOT, 'prefix');
         this.gameProcesses = new GameProcesses();
@@ -1256,6 +1259,31 @@ export class Launcher {
             'Launcher and installed-client desktop entries and icons recreated.');
     }
 
+    cachedIcon(kind) {
+        const name = this.iconCache[kind];
+        if (name === undefined)
+            return null;
+        if (typeof name !== 'string' || !name.startsWith(`${kind}-`) ||
+            !/^[a-z0-9_-]+-[a-f0-9]{12}\.png$/.test(name))
+            throw new Error(`Invalid cached icon entry for ${kind}.`);
+        const filename = path(ROOT, 'shortcut-icons', name);
+        return exists(filename) ? filename : null;
+    }
+
+    cacheIcon(kind, pixbuf) {
+        if (typeof kind !== 'string' || !/^[a-z0-9][a-z0-9_-]*$/.test(kind))
+            throw new Error(`Invalid icon cache kind: ${kind}`);
+        const [, png] = pixbuf.save_to_bufferv('png', [], []);
+        const digest = GLib.compute_checksum_for_data(GLib.ChecksumType.SHA256, png);
+        const folder = path(ROOT, 'shortcut-icons');
+        GLib.mkdir_with_parents(folder, 0o755);
+        const name = `${kind}-${digest.slice(0, 12)}.png`;
+        const filename = path(folder, name);
+        GLib.file_set_contents(filename, png);
+        this.iconCache[kind] = name;
+        return filename;
+    }
+
     shortcuts() {
         const applications = path(GLib.get_user_data_dir(), 'applications');
         GLib.mkdir_with_parents(applications, 0o755);
@@ -1287,7 +1315,16 @@ export class Launcher {
                 continue;
             }
             let shortcutIcon = kind === 'battlenet' ? battleNetIcon(this.prefix) : icon;
-            if (isWowKind(kind) || (kind === 'battlenet' && shortcutIcon === 'applications-internet')) {
+            if (kind === 'battlenet' && shortcutIcon !== 'applications-internet') {
+                try {
+                    this.cacheIcon(kind, GdkPixbuf.Pixbuf.new_from_file(shortcutIcon));
+                } catch (error) {
+                    warnings.push(`${label}: ${error.message}`);
+                    shortcutIcon = 'applications-internet';
+                }
+            }
+            if (isWowKind(kind) || kind === 'archon' || kind === 'curseforge-windows' ||
+                (kind === 'battlenet' && shortcutIcon === 'applications-internet')) {
                 try {
                     const bytes = extractWindowsIcon(executable);
                     if (!bytes)
@@ -1298,22 +1335,19 @@ export class Launcher {
                     const pixbuf = loader.get_pixbuf();
                     if (!pixbuf)
                         throw new Error('Windows icon could not be decoded');
-                    const [, png] = pixbuf.save_to_bufferv('png', [], []);
-                    const digest = GLib.compute_checksum_for_data(GLib.ChecksumType.SHA256, png);
-                    const folder = path(ROOT, 'shortcut-icons');
-                    GLib.mkdir_with_parents(folder, 0o755);
-                    shortcutIcon = path(folder, `${kind}-${digest.slice(0, 12)}.png`);
-                    GLib.file_set_contents(shortcutIcon, png);
+                    shortcutIcon = this.cacheIcon(kind, pixbuf);
                 } catch (error) {
                     const message = `${label}: ${error.message}`;
                     warnings.push(message);
-                    shortcutIcon = kind === 'battlenet' ? 'applications-internet' : 'applications-games';
+                    shortcutIcon = kind === 'battlenet' ? 'applications-internet' :
+                        isWowKind(kind) ? 'applications-games' : icon;
                 }
             }
             shortcutIcon = desktopValue(shortcutIcon);
             const content = `[Desktop Entry]\nType=Application\nName=${label}\nExec=/usr/bin/env ${desktopQuote(this.bin)} --launch ${kind}\nIcon=${shortcutIcon}\nTerminal=false\nCategories=Game;\n`;
             GLib.file_set_contents(path(applications, `${APP_ID}.${kind}.desktop`), content);
         }
+        writeJson(path(ROOT, 'shortcut-icons', 'icons.json'), this.iconCache);
         if (warnings.length)
             console.error(`Could not read some shortcut icons: ${warnings.join('; ')}`);
         return warnings;

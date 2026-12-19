@@ -368,10 +368,22 @@ await Promise.resolve().then(async () => {
     const decoded = GdkPixbuf.Pixbuf.new_from_file(wowIcon);
     assert(wowIcon.endsWith('.png') && decoded.get_width() === 4 && exists(foreverIcon) && foreverIcon !== wowIcon,
         'Each WoW client must use the icon extracted from its own executable');
+    const cached = new Launcher();
+    delete cached.settings.wow;
+    assert(cached.cachedIcon('wow') === wowIcon && cached.cachedIcon('forever') === foreverIcon &&
+        cached.cachedIcon('wow-classic') === null,
+    'Cached icons must survive restarting and client deselection, without mixing editions or inventing missing artwork');
     file(wowIcon, 'damaged icon');
     backend.recreateShortcuts();
     assert(GdkPixbuf.Pixbuf.new_from_file(wowIcon).get_width() === 4,
         'Recreating shortcuts must repair the extracted WoW icon');
+    file(wow, iconExecutable(0x0000ffff));
+    backend.recreateShortcuts();
+    assert(backend.cachedIcon('wow') !== wowIcon &&
+        GdkPixbuf.Pixbuf.new_from_file(backend.cachedIcon('wow')).get_pixels()[2] === 255,
+    'Changed executable artwork must refresh the cache with a new content-versioned icon');
+    file(wow, iconExecutable(0xff0000ff));
+    backend.recreateShortcuts();
     installLauncherDesktop(backend.bin);
     assert(readIcon(shortcut) === wowIcon, 'Reinstalling must not replace a WoW icon with the launcher icon');
     const malformed = `${temporary}/malformed.exe`;
@@ -420,6 +432,10 @@ await Promise.resolve().then(async () => {
     file(ptrShortcut, 'old shortcut');
     backend.shortcuts();
     assert(exists(`${temporary}/data/applications/${APP_ID}.wow-classic_era.desktop`), 'Detected editions need shortcuts');
+    const classicIcon = new Launcher().cachedIcon('wow-classic_era');
+    assert(classicIcon?.endsWith('.png') && GdkPixbuf.Pixbuf.new_from_file(classicIcon).get_width() === 4 &&
+        new Launcher().cachedIcon('wow-classic_era') === classicIcon,
+    'Detected Classic client artwork must be extracted, cached, and retained across launcher instances');
     assert(!exists(ptrShortcut), 'Previously created PTR shortcuts must be removed when hidden by default');
     const staleLauncher = new Launcher();
     backend.setShowTestClients(true);
@@ -514,10 +530,15 @@ await Promise.resolve().then(async () => {
     const shortcutIcon = `${backend.prefix}/drive_c/proton_shortcuts/icons/256x256/apps/1AC2_Battle.net Launcher.0.png`;
     file(`${backend.prefix}/drive_c/proton_shortcuts/Battle.net.desktop`,
         '[Desktop Entry]\nType=Application\nIcon=1AC2_Battle.net Launcher.0\n');
-    file(shortcutIcon, 'icon fixture');
+    file(shortcutIcon, GLib.file_get_contents(wowIcon)[1]);
     backend.recreateShortcuts();
     const desktopText = () => new TextDecoder().decode(GLib.file_get_contents(battleDesktop)[1]);
     assert(desktopText().includes(`Icon=${shortcutIcon}\n`), 'Battle.net must use its Proton-generated icon');
+    const cachedBattleIcon = backend.cachedIcon('battlenet');
+    assert(cachedBattleIcon.startsWith(`${ROOT}/shortcut-icons/battlenet-`) &&
+        GdkPixbuf.Pixbuf.new_from_file(cachedBattleIcon).get_width() === 4 &&
+        new Launcher().cachedIcon('battlenet') === cachedBattleIcon,
+    'Proton-generated Battle.net artwork must also persist in the shared local cache for the UI');
     installLauncherDesktop(backend.bin);
     assert(desktopText().includes(`Icon=${shortcutIcon}\n`), 'Reinstalling must preserve the Battle.net-specific icon');
     file(`${backend.prefix}/drive_c/proton_shortcuts/Battle.net.desktop`, '[Desktop Entry]\nIcon=../../invalid\n');

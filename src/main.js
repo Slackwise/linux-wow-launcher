@@ -1,4 +1,5 @@
 import Gtk from 'gi://Gtk?version=4.0';
+import Gdk from 'gi://Gdk?version=4.0';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import {APP_ID, ROOT, Launcher, isWowKind, isWowTestClient, launcherIconName, wowEditionLabel, wowEditionGroup, startProcess, finishProcess} from './core.js';
@@ -29,6 +30,7 @@ let statusRevision = 0;
 let busy = false;
 const controls = [];
 const buttonContents = new WeakMap();
+const applicationImages = [];
 const launchControls = [];
 const maintenanceActions = [];
 const itemActions = [];
@@ -192,6 +194,35 @@ function refresh() {
     protonUpdateButton?.set_sensitive(!preview && !busy && !running.size && !runningGames.size && !checkingUpdates && Boolean(protonCheck?.updateAvailable));
     umuUpdateButton?.set_sensitive(!preview && !busy && !running.size && !runningGames.size && !checkingUpdates && Boolean(umuCheck?.updateAvailable));
     driverUpdateButton?.set_sensitive(!preview && !busy && !running.size && !runningGames.size && !checkingUpdates && Boolean(driverCheck?.plan));
+    updateApplicationImages();
+}
+
+function updateApplicationImages() {
+    for (const entry of applicationImages) {
+        try {
+            const kind = typeof entry.kind === 'function' ? entry.kind() : entry.kind;
+            const filename = launcher.cachedIcon(kind);
+            if (filename === entry.source && !entry.error)
+                continue;
+            if (filename) {
+                const file = Gio.File.new_for_path(filename);
+                Gdk.Texture.new_from_file(file);
+                entry.image.set_from_gicon(new Gio.FileIcon({file}));
+            } else {
+                entry.image.set_from_icon_name(entry.fallback);
+            }
+            entry.source = filename;
+            entry.error = '';
+        } catch (error) {
+            if (entry.error !== error.message) {
+                console.error(error.message);
+                reportBackground(`Could not load a cached application icon: ${error.message}`);
+            }
+            entry.error = error.message;
+            entry.source = null;
+            entry.image.set_from_icon_name(entry.fallback);
+        }
+    }
 }
 
 function updateGameButton(button, kind) {
@@ -947,12 +978,15 @@ function preferencesGroup(title, description) {
     return {group, heading, list};
 }
 
-function actionRow(title, description, icon) {
+function actionRow(title, description, icon, kind) {
     const row = new Gtk.ListBoxRow({activatable: false, selectable: false, focusable: false});
     const content = new Gtk.Box({spacing: 12});
     content.add_css_class('launcher-row');
-    content.append(new Gtk.Image({icon_name: icon, pixel_size: 24,
-        accessible_role: Gtk.AccessibleRole.PRESENTATION}));
+    const image = new Gtk.Image({icon_name: icon, pixel_size: 24,
+        accessible_role: Gtk.AccessibleRole.PRESENTATION});
+    content.append(image);
+    if (kind)
+        applicationImages.push({image, kind, fallback: icon, source: undefined, error: ''});
     const labels = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 4,
         hexpand: true, valign: Gtk.Align.CENTER});
     labels.append(new Gtk.Label({label: title, xalign: 0, wrap: true}));
@@ -1009,13 +1043,19 @@ function setButtonLabel(widget, label) {
 }
 
 function variantRow(id, label) {
-    const {row, labels, actions} = actionRow(label, null, 'applications-games-symbolic');
+    const group = {id, kinds: []};
+    const {row, labels, actions} = actionRow(label, null, 'applications-games-symbolic',
+        () => group.kinds[group.dropdown.get_selected()]);
     const dropdown = Gtk.DropDown.new_from_strings(['No installed clients detected']);
     dropdown.update_property([Gtk.AccessibleProperty.LABEL], [`${label} client`]);
     labels.append(dropdown);
-    const group = {id, row, dropdown, kinds: []};
+    group.row = row;
+    group.dropdown = dropdown;
     group.button = button('Launch', () => gameAction(group.kinds[dropdown.get_selected()]));
-    dropdown.connect('notify::selected', () => updateGameButton(group.button, group.kinds[dropdown.get_selected()]));
+    dropdown.connect('notify::selected', () => {
+        updateGameButton(group.button, group.kinds[dropdown.get_selected()]);
+        updateApplicationImages();
+    });
     actions.append(group.button);
     variantGroups.push(group);
     return row;
@@ -1129,7 +1169,7 @@ app.connect('activate', () => {
     });
     const battleNetSection = preferencesGroup('Battle.net', 'Install and manage Blizzard games with Proton-CachyOS.');
     const {row: battleNetRow, actions: battleNetActions} = actionRow('Battle.net Launcher',
-        'Sign in, install games, and manage updates.', 'applications-internet-symbolic');
+        'Sign in, install games, and manage updates.', 'applications-internet-symbolic', 'battlenet');
     battleNetActions.append(button('Install', () => launcher.installBattleNet()));
     battleNetActions.append(button('Launch', () => launch('battlenet'), 'battlenet'));
     const battleNetMenu = menuButton(menuModels.battleNet, 'Battle.net actions');
@@ -1148,7 +1188,7 @@ app.connect('activate', () => {
         ['Forever', 'forever'],
     ]) {
         const {row, actions} = actionRow(label, kind === 'wow' ? 'The current live version of World of Warcraft.' :
-            'World of Warcraft Forever client.', 'applications-games-symbolic');
+            'World of Warcraft Forever client.', 'applications-games-symbolic', kind);
         gameRows[kind] = row;
         actions.append(button('Launch', () => gameAction(kind), kind));
         gameMenus[kind] = menuButton(menuModels.games[kind], `${label} actions`);
@@ -1185,7 +1225,10 @@ app.connect('activate', () => {
     const externalApps = externalSection.group;
     const externalBox = externalSection.list;
     const {row: curseforgeRow, labels: curseforgeLabels, actions: curseforgeActions} =
-        actionRow('CurseForge', null, 'applications-utilities-symbolic');
+        actionRow('CurseForge', null, 'applications-utilities-symbolic', () => {
+            const mode = curseforgeModes[curseforgeDropdown.get_selected()]?.id;
+            return mode ? `curseforge-${mode}` : null;
+        });
     curseforgeModes = launcher.curseforge.modes();
     curseforgeDropdown = Gtk.DropDown.new_from_strings(curseforgeModes.map(mode => mode.label));
     curseforgeDropdown.update_property([Gtk.AccessibleProperty.LABEL], ['CurseForge version']);
@@ -1198,7 +1241,7 @@ app.connect('activate', () => {
     curseforgeActions.append(curseforgeMenu);
     externalBox.append(curseforgeRow);
     const {row: archonRow, actions: archonActions} = actionRow('Archon', 'Windows companion app, running through Proton.',
-        'application-x-executable-symbolic');
+        'application-x-executable-symbolic', 'archon');
     archonActions.append(button('Install / update', () => launcher.installArchon()));
     archonActions.append(button('Launch', () => launch('archon'), 'archon'));
     externalBox.append(archonRow);
@@ -1246,6 +1289,7 @@ app.connect('activate', () => {
     if (!preview && !smokeTest) {
         try {
             launcher.shortcuts();
+            updateApplicationImages();
         } catch (error) {
             console.error(error.message);
             report(`Could not create desktop shortcuts: ${error.message}`);
@@ -1336,6 +1380,26 @@ app.connect('activate', () => {
                 if (classic.kinds.length !== 2 || !classic.button.get_sensitive() ||
                     test.row.get_visible() || other.kinds.join() !== 'wow-future')
                     throw new Error('Production WoW editions are not grouped correctly.');
+                const originalCachedIcon = launcher.cachedIcon;
+                const iconFile = Gio.File.new_for_uri(import.meta.url).get_parent().get_parent()
+                    .get_child('data').get_child(`${APP_ID}.png`).get_path();
+                try {
+                    launcher.cachedIcon = kind => kind === 'wow' || kind === 'wow-classic_anniversary' ? iconFile : null;
+                    refresh();
+                    const retailImage = applicationImages.find(entry => entry.kind === 'wow').image;
+                    const classicImage = classic.row.get_child().get_first_child();
+                    if (retailImage.get_gicon()?.get_file().get_path() !== iconFile ||
+                        retailImage.measure(Gtk.Orientation.HORIZONTAL, -1)[1] > 24 ||
+                        classicImage.get_icon_name() !== 'applications-games-symbolic')
+                        throw new Error('Cached artwork must stay row-sized, with a symbolic fallback for missing icons.');
+                    classic.dropdown.set_selected(1);
+                    if (classicImage.get_gicon()?.get_file().get_path() !== iconFile)
+                        throw new Error('Selecting an edition must update its cached icon immediately.');
+                } finally {
+                    launcher.cachedIcon = originalCachedIcon;
+                    classic.dropdown.set_selected(0);
+                    refresh();
+                }
                 testClientsSwitch.set_active(true);
                 if (!test.row.get_visible() || test.kinds.length !== 2 || !test.button.get_sensitive())
                     throw new Error('PTR / Beta toggle did not reveal detected test clients.');
