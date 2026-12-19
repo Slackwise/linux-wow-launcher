@@ -1,4 +1,5 @@
 import GLib from 'gi://GLib';
+import {missingRuntimePackages, validateAptRuntimePlan} from '../battlenet-runtime.js';
 
 export function parseAptPolicy(output) {
     const packages = [];
@@ -42,6 +43,44 @@ export const ubuntu = {
         const manager = this.manager(launcher);
         await launcher.run([...authorize, manager, 'update']);
         await launcher.run([...authorize, manager, 'install', '-y', '--no-install-recommends', ...packages]);
+    },
+
+    async checkBattleNetRuntime(launcher) {
+        const installed = (await launcher.run([
+            'dpkg-query', '-W', '-f=${Package}:${Architecture}\t${db:Status-Status}\t${Version}\n',
+        ])).split('\n').map(line => line.split('\t'))
+            .filter(([, status]) => status === 'installed')
+            .map(([name, , version]) => ({name, version}));
+        const nvidia = installed.filter(pkg => /^libnvidia-gl-\d+(?:-server)?:amd64$/.test(pkg.name));
+        if (nvidia.length > 1)
+            throw new Error('Multiple NVIDIA library branches are installed. Configure matching 32-bit graphics libraries using Ubuntu tools.');
+        const graphics = nvidia.length ?
+            nvidia.map(pkg => [pkg.name, pkg.name.replace(/:amd64$/, ':i386')]) :
+            [['mesa-vulkan-drivers:amd64', 'mesa-vulkan-drivers:i386']];
+        for (const [nativeName, name] of graphics) {
+            const native = installed.find(pkg => pkg.name === nativeName);
+            const counterpart = installed.find(pkg => pkg.name === name);
+            if (nvidia.length && counterpart && counterpart.version !== native.version)
+                throw new Error('The installed 32-bit NVIDIA libraries do not match the native driver. Repair the driver packages using Ubuntu tools.');
+        }
+        const packages = missingRuntimePackages(installed, ['libc6:i386', 'libvulkan1:i386'], graphics);
+        const specs = packages.map(name => {
+            const native = installed.find(pkg => pkg.name === name.replace(/:i386$/, ':amd64'));
+            return name.startsWith('libnvidia-gl-') ? `${name}=${native.version}` : name;
+        });
+        const architectures = (await launcher.run(['dpkg', '--print-foreign-architectures'])).trim().split(/\s+/);
+        return {packages, specs, enableI386: !architectures.includes('i386')};
+    },
+
+    async installBattleNetRuntime(launcher, authorize, plan) {
+        if (plan.enableI386)
+            await launcher.run([...authorize, 'dpkg', '--add-architecture', 'i386']);
+        const manager = this.manager(launcher);
+        await launcher.run([...authorize, manager, 'update']);
+        const output = await launcher.run([manager, '--simulate', 'install', '--no-install-recommends', ...plan.specs],
+            {env: {LC_ALL: 'C'}});
+        validateAptRuntimePlan(output);
+        await launcher.run([...authorize, manager, 'install', '-y', '--no-install-recommends', '--no-remove', ...plan.specs]);
     },
 
     async checkDrivers(driver) {

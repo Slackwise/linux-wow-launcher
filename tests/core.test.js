@@ -1,13 +1,16 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import GdkPixbuf from 'gi://GdkPixbuf';
 
 const temporary = GLib.dir_make_tmp('linux-wow-launcher-tests-XXXXXX');
 GLib.setenv('XDG_DATA_HOME', `${temporary}/data`, true);
 GLib.setenv('XDG_CONFIG_HOME', `${temporary}/config`, true);
-const {Launcher, ROOT, APP_ID, exists, selectAsset, desktopQuote, readJson, writeJson,
+const {Launcher, ROOT, APP_ID, exists, installLauncherDesktop, selectAsset, desktopQuote, readJson, writeJson,
     isWowTestClient, wowEditionGroup} = await import('../src/core.js');
 const {distroById} = await import('../src/distros/index.js');
 const {CurseForge} = await import('../src/curseforge.js');
+const {extractWindowsIcon} = await import('../src/windows-icons.js');
+const {missingRuntimePackages, validateAptRuntimePlan} = await import('../src/battlenet-runtime.js');
 
 function assert(condition, message) {
     if (!condition)
@@ -37,6 +40,61 @@ async function rejects(operation, expected) {
 function file(filename, contents = '') {
     GLib.mkdir_with_parents(GLib.path_get_dirname(filename), 0o700);
     GLib.file_set_contents(filename, contents);
+}
+
+function iconExecutable(color, is64 = false) {
+    const pixbuf = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, true, 8, 4, 4);
+    pixbuf.fill(color);
+    const [, png] = pixbuf.save_to_bufferv('png', [], []);
+    const bytes = new Uint8Array(0x800);
+    const data = new DataView(bytes.buffer);
+    const u16 = (offset, value) => data.setUint16(offset, value, true);
+    const u32 = (offset, value) => data.setUint32(offset, value, true);
+    u16(0, 0x5a4d);
+    u32(60, 0x80);
+    u32(0x80, 0x4550);
+    u16(0x86, 1);
+    const optionalSize = is64 ? 240 : 224;
+    u16(0x94, optionalSize);
+    const optional = 0x98;
+    const directories = is64 ? 112 : 96;
+    u16(optional, is64 ? 0x20b : 0x10b);
+    u32(optional + directories - 4, 16);
+    u32(optional + directories + 16, 0x1000);
+    u32(optional + directories + 20, 0x400);
+    const section = optional + optionalSize;
+    u32(section + 12, 0x1000);
+    u32(section + 16, 0x400);
+    u32(section + 20, 0x400);
+    const base = 0x400;
+    const dir = (offset, id, target) => {
+        u16(base + offset + 14, 1);
+        u32(base + offset + 16, id);
+        u32(base + offset + 20, target);
+    };
+    u16(base + 14, 2);
+    u32(base + 16, 3);
+    u32(base + 20, 0x80000020);
+    u32(base + 24, 14);
+    u32(base + 28, 0x80000060);
+    dir(0x20, 1, 0x80000038);
+    dir(0x38, 1033, 0x50);
+    u32(base + 0x50, 0x10c0);
+    u32(base + 0x54, png.length);
+    dir(0x60, 1, 0x80000078);
+    dir(0x78, 1033, 0x90);
+    u32(base + 0x90, 0x10a0);
+    u32(base + 0x94, 20);
+    u16(base + 0xa2, 1);
+    u16(base + 0xa4, 1);
+    bytes[base + 0xa6] = 4;
+    bytes[base + 0xa7] = 4;
+    u16(base + 0xaa, 1);
+    u16(base + 0xac, 32);
+    u32(base + 0xae, png.length);
+    u16(base + 0xb2, 1);
+    bytes.set(png, base + 0xc0);
+    return bytes;
 }
 
 const asset = name => ({
@@ -93,6 +151,106 @@ await Promise.resolve().then(async () => {
     declined.run = async () => { throw new Error('Authorization denied'); };
     await rejects(() => declined.ensureDependency('python'), 'Authorization denied');
 
+    const runtimeFixtures = [
+        {id: 'ubuntu', output: 'libc6:amd64\tinstalled\t2.43\nlibvulkan1:amd64\tinstalled\t1.4\nlibnvidia-gl-620:amd64\tinstalled\t620.1\nmesa-vulkan-drivers:amd64\tinstalled\t26.2\n',
+            missing: ['libc6:i386', 'libvulkan1:i386', 'libnvidia-gl-620:i386']},
+        {id: 'arch', output: 'glibc 2.43-1\nvulkan-icd-loader 1.4-1\nvulkan-radeon 26.2-1\n',
+            missing: ['lib32-glibc', 'lib32-vulkan-icd-loader', 'lib32-vulkan-radeon']},
+        {id: 'fedora', output: 'glibc\t0:2.43-1\tx86_64\nvulkan-loader\t0:1.4-1\tx86_64\nmesa-vulkan-drivers\t0:26.2-1\tx86_64\n',
+            missing: ['glibc.i686', 'vulkan-loader.i686', 'mesa-vulkan-drivers.i686']},
+    ];
+    for (const fixture of runtimeFixtures) {
+        const distro = {...distroById(fixture.id), isImmutable: () => false};
+        const commands = [];
+        let complete = false;
+        const runtime = new Launcher(() => {}, async (_packages, detail) => {
+            assert(detail.includes('32-bit'), 'Runtime confirmation must explain why system libraries are needed');
+            return true;
+        });
+        runtime.findProgram = name => `/usr/bin/${name}`;
+        runtime.distro = () => distro;
+        runtime.run = async argv => {
+            commands.push(argv);
+            if (argv[0] === 'dpkg' && argv.includes('--print-foreign-architectures'))
+                return complete ? 'i386\n' : '';
+            if (argv.includes('-Sp'))
+                return fixture.missing.map(name => `${name} 26.2-1`).join('\n');
+            if (argv[0] === 'dpkg-query' || argv[0] === 'pacman' || argv[0] === 'rpm') {
+                return fixture.output + (complete ? fixture.missing.map(name =>
+                    fixture.id === 'ubuntu' ? `${name}\tinstalled\t${name.startsWith('libnvidia-gl-') ? '620.1' : '1'}\n` :
+                        fixture.id === 'arch' ? `${name} 26.2-1\n` :
+                            `${name.replace(/\.i686$/, '')}\t0:1-1\ti686\n`).join('') : '');
+            }
+            if (argv.includes('--simulate'))
+                return '0 upgraded, 3 newly installed, 0 to remove and 0 not upgraded.\n';
+            if (argv.includes('install') || argv.includes('-S'))
+                complete = true;
+            return '';
+        };
+        const plan = await distro.checkBattleNetRuntime(runtime);
+        assert(plan.packages.join() === fixture.missing.join(), `${fixture.id} must select only the matching 32-bit runtime`);
+        if (fixture.id === 'ubuntu')
+            assert(plan.specs.includes('libnvidia-gl-620:i386=620.1') && plan.enableI386,
+                'Ubuntu must pin NVIDIA to its installed version and request i386 support');
+        await runtime.ensureBattleNetRuntime();
+        assert(complete && commands.some(argv => argv[0] === '/usr/bin/pkexec'),
+            'Runtime changes must use system authorization');
+        commands.length = 0;
+        await runtime.ensureBattleNetRuntime();
+        assert(!commands.some(argv => argv[0] === '/usr/bin/pkexec'), 'A complete runtime must not reinstall or request authorization');
+        complete = false;
+        commands.length = 0;
+        runtime.confirmPackages = async () => false;
+        await rejects(() => runtime.ensureBattleNetRuntime(), 'Installation cancelled');
+        assert(!commands.some(argv => argv[0] === '/usr/bin/pkexec'), 'Cancellation must not change the system');
+        runtime.confirmPackages = async () => true;
+        runtime.findProgram = name => ['pkexec', 'sudo'].includes(name) ? null : `/usr/bin/${name}`;
+        await rejects(() => runtime.ensureBattleNetRuntime(), 'Graphical authorization is unavailable');
+        runtime.findProgram = name => `/usr/bin/${name}`;
+        distro.installBattleNetRuntime = async () => {};
+        await rejects(() => runtime.ensureBattleNetRuntime(), 'runtime setup is incomplete');
+        distro.installBattleNetRuntime = async () => { throw new Error('Runtime authorization denied'); };
+        await rejects(() => runtime.ensureBattleNetRuntime(), 'Runtime authorization denied');
+        if (fixture.id === 'fedora') {
+            distro.isImmutable = () => true;
+            await rejects(() => distro.checkBattleNetRuntime(runtime), 'Fedora Atomic');
+            complete = true;
+            assert(!(await distro.checkBattleNetRuntime(runtime)).packages.length,
+                'A manually configured Fedora Atomic runtime must still work');
+        }
+    }
+    throws(() => missingRuntimePackages([], ['loader'], []), 'No supported packaged graphics driver');
+    validateAptRuntimePlan('0 upgraded, 2 newly installed, 0 to remove and 0 not upgraded.\nInst libc6:i386 (2.43 Ubuntu)\n');
+    throws(() => validateAptRuntimePlan('Remv nvidia-driver-620\n'), 'remove or upgrade');
+    throws(() => validateAptRuntimePlan('Inst libnvidia-gl-620 [620.1] (620.2 Ubuntu)\n'), 'remove or upgrade');
+    throws(() => validateAptRuntimePlan('unrecognized output'), 'Could not verify');
+    const unsafeArch = new Launcher();
+    unsafeArch.findProgram = name => `/usr/bin/${name}`;
+    unsafeArch.run = async () => 'lib32-nvidia-utils 621.1-1\n';
+    await rejects(() => distroById('arch').installBattleNetRuntime(unsafeArch, ['/usr/bin/pkexec'],
+        {packages: ['lib32-nvidia-utils'], installed: [{name: 'nvidia-utils', version: '620.1-1'}]}), 'does not match');
+    unsafeArch.run = async () => 'glibc 2.44-1\nlib32-glibc 2.44-1\n';
+    await rejects(() => distroById('arch').installBattleNetRuntime(unsafeArch, ['/usr/bin/pkexec'],
+        {packages: ['lib32-glibc'], installed: [{name: 'glibc', version: '2.43-1'}]}), 'updating existing');
+    const fedoraNvidia = {...distroById('fedora'), isImmutable: () => false};
+    const nvidiaRuntime = new Launcher();
+    nvidiaRuntime.run = async () => 'xorg-x11-drv-nvidia-libs\t0:620.1-1\tx86_64\nmesa-vulkan-drivers\t0:26.2-1\tx86_64\n';
+    const nvidiaPlan = await fedoraNvidia.checkBattleNetRuntime(nvidiaRuntime);
+    assert(nvidiaPlan.specs.includes('xorg-x11-drv-nvidia-libs-0:620.1-1.i686') &&
+        !nvidiaPlan.packages.includes('mesa-vulkan-drivers.i686'),
+    'Fedora must pin the installed NVIDIA version without requesting redundant Mesa drivers');
+    let runtimeChecks = 0;
+    const runtimeLaunch = new Launcher();
+    runtimeLaunch.ensureBattleNetRuntime = async () => { runtimeChecks++; };
+    runtimeLaunch.executable = () => '/fixture/Battle.net.exe';
+    runtimeLaunch.prepareLaunch = async executable => ({argv: [executable], options: {}});
+    await runtimeLaunch.prepareKind('battlenet');
+    assert(runtimeChecks === 1, 'Direct Battle.net launch must check the runtime');
+    runtimeLaunch.executable = () => null;
+    runtimeLaunch.prepareLaunch = Launcher.prototype.prepareLaunch;
+    await rejects(() => runtimeLaunch.prepareKind('battlenet'), 'Executable not found');
+    assert(runtimeChecks === 1, 'A missing Battle.net executable must not trigger system package setup');
+
     const protonAsset = asset('proton-cachyos-11.0-slr-x86_64.tar.xz');
     assert(selectAsset({tag_name: 'v1', assets: [
         asset('proton-cachyos-11.0-slr-arm64.tar.xz'),
@@ -108,8 +266,8 @@ await Promise.resolve().then(async () => {
     const backend = new Launcher();
     const wow = `${temporary}/games with spaces/_retail_/Wow.exe`;
     const forever = `${temporary}/forever/WowClassic.exe`;
-    file(wow);
-    file(forever);
+    file(wow, iconExecutable(0xff0000ff));
+    file(forever, iconExecutable(0x00ff00ff, true));
     backend.setClient('wow', wow);
     backend.setClient('forever', forever);
     assert(new Launcher().clientExe('wow') === wow, 'Client selection must persist');
@@ -119,6 +277,29 @@ await Promise.resolve().then(async () => {
     'Archon default path must point at selected WoW folder');
     const shortcut = `${temporary}/data/applications/${APP_ID}.wow.desktop`;
     assert(exists(shortcut), 'Selecting client must create direct shortcut');
+    const readIcon = filename => {
+        const entry = new GLib.KeyFile();
+        entry.load_from_file(filename, GLib.KeyFileFlags.NONE);
+        return entry.get_string('Desktop Entry', 'Icon');
+    };
+    const wowIcon = readIcon(shortcut);
+    const foreverIcon = readIcon(`${temporary}/data/applications/${APP_ID}.forever.desktop`);
+    const decoded = GdkPixbuf.Pixbuf.new_from_file(wowIcon);
+    assert(wowIcon.endsWith('.png') && decoded.get_width() === 4 && exists(foreverIcon) && foreverIcon !== wowIcon,
+        'Each WoW client must use the icon extracted from its own executable');
+    file(wowIcon, 'damaged icon');
+    backend.recreateShortcuts();
+    assert(GdkPixbuf.Pixbuf.new_from_file(wowIcon).get_width() === 4,
+        'Recreating shortcuts must repair the extracted WoW icon');
+    installLauncherDesktop(backend.bin);
+    assert(readIcon(shortcut) === wowIcon, 'Reinstalling must not replace a WoW icon with the launcher icon');
+    const malformed = `${temporary}/malformed.exe`;
+    const broken = new Uint8Array(64);
+    broken[0] = 0x4d;
+    broken[1] = 0x5a;
+    broken[60] = 0xff;
+    file(malformed, broken);
+    throws(() => extractWindowsIcon(malformed), 'bounds');
     if (GLib.find_program_in_path('desktop-file-validate'))
         await backend.run(['desktop-file-validate', shortcut]);
     const fakeBin = `${temporary}/bin with spaces/50% $cash`;
@@ -142,7 +323,7 @@ await Promise.resolve().then(async () => {
     const managedRoot = `${backend.prefix}/drive_c/Program Files (x86)/World of Warcraft`;
     for (const [folder, executable] of [['_Classic_Era_', 'WowClassic.exe'], ['_classic_anniversary_', 'WowClassic.exe'],
         ['_retail_ptr_', 'WowT.exe'], ['_classic_beta_', 'WowClassicB.exe'], ['_future_', 'Wow.exe']])
-        file(`${managedRoot}/${folder}/${executable}`);
+        file(`${managedRoot}/${folder}/${executable}`, iconExecutable(0x0000ffff));
     const variants = backend.wowVariants();
     for (const kind of ['wow-classic_era', 'wow-classic_anniversary', 'wow-retail_ptr', 'wow-classic_beta', 'wow-future'])
         assert(variants.some(variant => variant.kind === kind), `Must detect ${kind}`);
@@ -241,11 +422,29 @@ await Promise.resolve().then(async () => {
     'A conflicting second client must not change the first discovery link');
 
     const battle = `${backend.prefix}/drive_c/Program Files (x86)/Battle.net/Battle.net.123/Battle.net.exe`;
-    file(battle);
+    file(battle, iconExecutable(0xffff00ff));
     assert(backend.battleNetExe() === battle, 'Versioned Battle.net layout must be found');
     backend.download = () => { throw new Error('Unexpected download'); };
+    backend.ensureBattleNetRuntime = async () => { runtimeChecks++; };
     await backend.installBattleNet();
-    assert(exists(`${temporary}/data/applications/${APP_ID}.battlenet.desktop`), 'Existing install needs shortcut');
+    assert(runtimeChecks === 2, 'Battle.net installation must check the runtime even for an existing installation');
+    const battleDesktop = `${temporary}/data/applications/${APP_ID}.battlenet.desktop`;
+    assert(exists(battleDesktop), 'Existing install needs shortcut');
+    const shortcutIcon = `${backend.prefix}/drive_c/proton_shortcuts/icons/256x256/apps/1AC2_Battle.net Launcher.0.png`;
+    file(`${backend.prefix}/drive_c/proton_shortcuts/Battle.net.desktop`,
+        '[Desktop Entry]\nType=Application\nIcon=1AC2_Battle.net Launcher.0\n');
+    file(shortcutIcon, 'icon fixture');
+    backend.recreateShortcuts();
+    const desktopText = () => new TextDecoder().decode(GLib.file_get_contents(battleDesktop)[1]);
+    assert(desktopText().includes(`Icon=${shortcutIcon}\n`), 'Battle.net must use its Proton-generated icon');
+    installLauncherDesktop(backend.bin);
+    assert(desktopText().includes(`Icon=${shortcutIcon}\n`), 'Reinstalling must preserve the Battle.net-specific icon');
+    file(`${backend.prefix}/drive_c/proton_shortcuts/Battle.net.desktop`, '[Desktop Entry]\nIcon=../../invalid\n');
+    backend.shortcuts();
+    const extractedBattleIcon = readIcon(battleDesktop);
+    assert(extractedBattleIcon.startsWith(`${ROOT}/shortcut-icons/battlenet-`) &&
+        GdkPixbuf.Pixbuf.new_from_file(extractedBattleIcon).get_width() === 4,
+    'Invalid Proton icon names must fall back to the executable icon');
 
     const proton = `${ROOT}/fixture-proton`;
     file(`${proton}/proton`);

@@ -119,9 +119,9 @@ function confirm(title, detail, acceptLabel = 'Continue', parent = window) {
     });
 }
 
-function confirmPackages(packageName) {
+function confirmPackages(packageName, detail = 'Only this missing package and its dependencies will be installed using your distro package manager. System authorization is required. Proton and Windows applications remain in your user-local directory.') {
     return confirm(`Install missing system dependency: ${packageName}?`,
-        'Only this missing package and its dependencies will be installed using your distro package manager. System authorization is required. Proton and Windows applications remain in your user-local directory.', 'Install');
+        detail, 'Install');
 }
 
 async function confirmMaintenance(title, detail, label) {

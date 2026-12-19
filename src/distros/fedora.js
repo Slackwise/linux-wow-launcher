@@ -1,4 +1,5 @@
 import GLib from 'gi://GLib';
+import {missingRuntimePackages} from '../battlenet-runtime.js';
 
 const nvidiaPackage = name => /^(?:(?:akmod|kmod)-nvidia(?:-|$)|xorg-x11-drv-nvidia(?:-|$)|nvidia-driver(?:-|$)|nvidia-(?:settings|modprobe|persistenced))/.test(name);
 
@@ -23,6 +24,36 @@ export const fedora = {
         if (this.isImmutable())
             throw new Error('Install missing dependencies using Fedora Atomic system tools, then retry.');
         await launcher.run([...authorize, this.manager(launcher), 'install', '-y', ...packages]);
+    },
+
+    async checkBattleNetRuntime(launcher) {
+        const installed = parseRpmPackages(await launcher.run([
+            'rpm', '-qa', '--queryformat', '%{NAME}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\t%{ARCH}\n',
+        ])).map(pkg => ({name: `${pkg.name}.${pkg.arch}`, version: pkg.version}));
+        const nvidia = installed.find(pkg => pkg.name === 'xorg-x11-drv-nvidia-libs.x86_64');
+        const counterpart = installed.find(pkg => pkg.name === 'xorg-x11-drv-nvidia-libs.i686');
+        if (nvidia && counterpart && nvidia.version !== counterpart.version)
+            throw new Error('The installed 32-bit NVIDIA libraries do not match the native driver. Repair the Fedora driver packages using distro tools.');
+        const graphics = nvidia ?
+            [['xorg-x11-drv-nvidia-libs.x86_64', 'xorg-x11-drv-nvidia-libs.i686']] :
+            [['mesa-vulkan-drivers.x86_64', 'mesa-vulkan-drivers.i686']];
+        const packages = missingRuntimePackages(installed, ['glibc.i686', 'vulkan-loader.i686'], graphics);
+        if (this.isImmutable() && packages.length)
+            throw new Error(`Configure the missing Battle.net runtime using Fedora Atomic system tools: ${packages.join(', ')}.`);
+        const specs = packages.map(name => {
+            if (name !== 'xorg-x11-drv-nvidia-libs.i686')
+                return name;
+            const native = installed.find(pkg => pkg.name === 'xorg-x11-drv-nvidia-libs.x86_64');
+            return `xorg-x11-drv-nvidia-libs-${native.version}.i686`;
+        });
+        return {packages, specs};
+    },
+
+    async installBattleNetRuntime(launcher, authorize, plan) {
+        if (this.isImmutable())
+            throw new Error('Install the Battle.net runtime using Fedora Atomic system tools.');
+        await launcher.run([...authorize, this.manager(launcher), 'install', '-y',
+            '--setopt=install_weak_deps=False', '--setopt=allow_vendor_change=False', ...plan.specs]);
     },
 
     async checkDrivers(driver) {

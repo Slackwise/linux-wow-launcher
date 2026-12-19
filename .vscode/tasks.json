@@ -2,6 +2,13 @@
     "version": "2.0.0",
     "tasks": [
         {
+            "label": "App: Install Linux WoW Launcher",
+            "type": "process",
+            "command": "bash",
+            "args": ["${workspaceFolder}/install.sh", "--from-source=${workspaceFolder}"],
+            "problemMatcher": []
+        },
+        {
             "label": "App: Launch Linux WoW Launcher",
             "type": "process",
             "command": "gjs",

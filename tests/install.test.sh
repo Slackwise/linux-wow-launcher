@@ -177,7 +177,7 @@ if command -v gjs >/dev/null && gjs -c 'imports.gi.versions.Gtk="4.0"; imports.g
     [[ $original_icon != "$updated_icon" ]]
     cmp "$fixture/alternate/data/io.github.Slackwise.LinuxWoWLauncher.svg" \
         "$updated_icon"
-    grep -Fx "Icon=$updated_icon" "$fixture/data/applications/io.github.Slackwise.LinuxWoWLauncher.battlenet.desktop"
+    grep -Fx 'Icon=applications-internet' "$fixture/data/applications/io.github.Slackwise.LinuxWoWLauncher.battlenet.desktop"
     if command -v desktop-file-validate >/dev/null; then
         desktop-file-validate "$desktop"
     fi

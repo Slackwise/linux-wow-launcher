@@ -161,6 +161,7 @@ await Promise.resolve().then(async () => {
     assert(text(`${backend.prefix}/user.reg`).includes('"keep"'), 'Reset must retain WoW registry state');
     backend.download = async (_url, filename) => file(filename, 'installer');
     backend.ensureUmu = async () => [];
+    backend.ensureBattleNetRuntime = async () => {};
     backend.ensureProton = async () => {};
     backend.execute = async () => {
         assert(!exists(battle), 'Reinstall must remove old launcher binaries');

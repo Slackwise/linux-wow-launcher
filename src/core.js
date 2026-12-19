@@ -1,10 +1,12 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import GdkPixbuf from 'gi://GdkPixbuf';
 import {detectDistro} from './distros/index.js';
 import {authorization} from './system.js';
 import {CurseForge} from './curseforge.js';
 import {SelfUpdate} from './self-update.js';
 import {WindowsDrives} from './windows-drives.js';
+import {extractWindowsIcon} from './windows-icons.js';
 
 export const APP_ID = 'io.github.Slackwise.LinuxWoWLauncher';
 export const ROOT = GLib.build_filenamev([GLib.get_user_data_dir(), 'linux-wow-launcher']);
@@ -108,6 +110,32 @@ function installVersionedIcon(forceRefresh = false) {
     return name;
 }
 
+function battleNetIcon(prefix) {
+    const shortcuts = path(prefix, 'drive_c', 'proton_shortcuts');
+    const desktop = path(shortcuts, 'Battle.net.desktop');
+    if (!exists(desktop))
+        return 'applications-internet';
+    const entry = new GLib.KeyFile();
+    let name;
+    try {
+        entry.load_from_file(desktop, GLib.KeyFileFlags.NONE);
+        name = entry.get_string('Desktop Entry', 'Icon');
+    } catch (error) {
+        console.error(`Could not read the Battle.net icon: ${error.message}`);
+        return 'applications-internet';
+    }
+    if (!name || name === '.' || name === '..' || /[/\\\r\n]/.test(name)) {
+        console.error('Could not read the Battle.net icon: invalid icon name.');
+        return 'applications-internet';
+    }
+    for (const size of [256, 128, 64, 48, 32, 24, 16]) {
+        const icon = path(shortcuts, 'icons', `${size}x${size}`, 'apps', `${name}.png`);
+        if (Gio.File.new_for_path(icon).query_file_type(Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null) === Gio.FileType.REGULAR)
+            return icon;
+    }
+    return 'applications-internet';
+}
+
 export function installLauncherDesktop(bin) {
     const applications = path(GLib.get_user_data_dir(), 'applications');
     const icons = path(GLib.get_user_data_dir(), 'icons', 'hicolor', 'scalable', 'apps');
@@ -128,11 +156,14 @@ export function installLauncherDesktop(bin) {
             const kind = filename.slice(APP_ID.length + 1, -'.desktop'.length);
             if (!isWowKind(kind) && !['battlenet', 'archon', 'curseforge-native', 'curseforge-appimage', 'curseforge-windows'].includes(kind))
                 continue;
+            if (isWowKind(kind))
+                continue;
             const target = path(applications, filename);
             const [, bytes] = GLib.file_get_contents(target);
             const contents = new TextDecoder().decode(bytes);
+            const shortcutIcon = kind === 'battlenet' ? desktopValue(battleNetIcon(path(ROOT, 'prefix'))) : icon;
             const updated = /^Icon=.*$/m.test(contents) ?
-                contents.replace(/^Icon=.*$/m, () => `Icon=${icon}`) : `${contents.trimEnd()}\nIcon=${icon}\n`;
+                contents.replace(/^Icon=.*$/m, () => `Icon=${shortcutIcon}`) : `${contents.trimEnd()}\nIcon=${shortcutIcon}\n`;
             if (updated !== contents)
                 GLib.file_set_contents(target, updated);
         }
@@ -257,6 +288,33 @@ export class Launcher {
         if (!installed)
             throw new Error(`Package installation completed but ${programs.join(' / ')} is still missing.`);
         return installed;
+    }
+
+    async ensureBattleNetRuntime() {
+        const distro = this.distro();
+        if (!distro?.manager(this)) {
+            this.report('Automatic Battle.net runtime setup is unavailable on this distro. Provide the 32-bit loader, Vulkan loader and matching graphics libraries using your distro tools.');
+            return;
+        }
+        const plan = await distro.checkBattleNetRuntime(this);
+        if (!plan.packages.length)
+            return;
+        const detail = [
+            'Battle.net needs the host 32-bit runtime and Vulkan libraries matching your installed graphics driver.',
+            plan.enableI386 ? 'Ubuntu i386 package support will be enabled and APT indexes refreshed.' : '',
+            distro.id === 'arch' ? 'The multilib repository must already be enabled. This app will not refresh pacman indexes or perform a system upgrade.' : '',
+            'Only the missing packages and their dependencies will be requested. Administrator authorization is required; Proton and Battle.net remain user-local.',
+        ].filter(Boolean).join('\n\n');
+        if (!await this.confirmPackages(plan.packages.join(', '), detail))
+            throw new Error('Installation cancelled. The 32-bit runtime is required to run Battle.net.');
+        const authorize = authorization(this);
+        if (!authorize)
+            throw new Error(`Graphical authorization is unavailable. Install ${plan.packages.join(', ')} using your distro tools, then retry.`);
+        this.report('Installing missing Battle.net runtime libraries. Authorize in the system prompt.');
+        await distro.installBattleNetRuntime(this, authorize, plan);
+        const remaining = await distro.checkBattleNetRuntime(this);
+        if (remaining.packages.length)
+            throw new Error(`Battle.net runtime setup is incomplete: ${remaining.packages.join(', ')}.`);
     }
 
     async release(repo) {
@@ -519,10 +577,14 @@ export class Launcher {
     async prepareKind(kind) {
         if (kind.startsWith('curseforge-'))
             return this.curseforge.prepareLaunch(kind.slice('curseforge-'.length));
-        return this.prepareLaunch(this.executable(kind));
+        const executable = this.executable(kind);
+        if (kind === 'battlenet' && executable)
+            await this.ensureBattleNetRuntime();
+        return this.prepareLaunch(executable);
     }
 
     async installBattleNet(reinstall = false) {
+        await this.ensureBattleNetRuntime();
         if (this.battleNetExe() && !reinstall) {
             this.shortcuts();
             this.report('Battle.net is already installed.');
@@ -1083,6 +1145,7 @@ export class Launcher {
             path(icons, `${APP_ID}.svg`),
             ...this.children(icons).filter(name => name.startsWith(`${APP_ID}-`) &&
                 /^[a-f0-9]{12}\.svg$/.test(name.slice(APP_ID.length + 1))).map(name => path(icons, name)),
+            path(ROOT, 'shortcut-icons'),
             this.bin,
             path(ROOT, 'app'),
         ];
@@ -1122,15 +1185,18 @@ export class Launcher {
 
     recreateShortcuts() {
         installLauncherDesktop(this.bin);
-        this.shortcuts();
-        this.report('Launcher and installed-client desktop entries and icons recreated.');
+        const warnings = this.shortcuts();
+        this.report(warnings.length ?
+            `Desktop entries recreated, but some icons could not be read: ${warnings.join('; ')}` :
+            'Launcher and installed-client desktop entries and icons recreated.');
     }
 
     shortcuts() {
         const applications = path(GLib.get_user_data_dir(), 'applications');
         GLib.mkdir_with_parents(applications, 0o755);
         const iconName = installVersionedIcon();
-        const icon = desktopValue(path(GLib.get_user_data_dir(), 'icons', 'hicolor', 'scalable', 'apps', `${iconName}.svg`));
+        const icon = path(GLib.get_user_data_dir(), 'icons', 'hicolor', 'scalable', 'apps', `${iconName}.svg`);
+        const warnings = [];
         const labels = {battlenet: 'Battle.net', wow: 'World of Warcraft', forever: 'World of Warcraft Forever', archon: 'Archon'};
         for (const mode of this.curseforge.modes())
             labels[`curseforge-${mode.id}`] = `CurseForge (${mode.label})`;
@@ -1148,14 +1214,43 @@ export class Launcher {
             }
         }
         for (const [kind, label] of Object.entries(labels)) {
-            if (!this.executable(kind)) {
+            const executable = this.executable(kind);
+            if (!executable) {
                 const filename = path(applications, `${APP_ID}.${kind}.desktop`);
                 if (exists(filename))
                     Gio.File.new_for_path(filename).delete(null);
                 continue;
             }
-            const content = `[Desktop Entry]\nType=Application\nName=${label}\nExec=/usr/bin/env ${desktopQuote(this.bin)} --launch ${kind}\nIcon=${icon}\nTerminal=false\nCategories=Game;\n`;
+            let shortcutIcon = kind === 'battlenet' ? battleNetIcon(this.prefix) : icon;
+            if (isWowKind(kind) || (kind === 'battlenet' && shortcutIcon === 'applications-internet')) {
+                try {
+                    const bytes = extractWindowsIcon(executable);
+                    if (!bytes)
+                        throw new Error('No Windows icon resource found');
+                    const loader = GdkPixbuf.PixbufLoader.new_with_type('ico');
+                    loader.write(bytes);
+                    loader.close();
+                    const pixbuf = loader.get_pixbuf();
+                    if (!pixbuf)
+                        throw new Error('Windows icon could not be decoded');
+                    const [, png] = pixbuf.save_to_bufferv('png', [], []);
+                    const digest = GLib.compute_checksum_for_data(GLib.ChecksumType.SHA256, png);
+                    const folder = path(ROOT, 'shortcut-icons');
+                    GLib.mkdir_with_parents(folder, 0o755);
+                    shortcutIcon = path(folder, `${kind}-${digest.slice(0, 12)}.png`);
+                    GLib.file_set_contents(shortcutIcon, png);
+                } catch (error) {
+                    const message = `${label}: ${error.message}`;
+                    warnings.push(message);
+                    shortcutIcon = kind === 'battlenet' ? 'applications-internet' : 'applications-games';
+                }
+            }
+            shortcutIcon = desktopValue(shortcutIcon);
+            const content = `[Desktop Entry]\nType=Application\nName=${label}\nExec=/usr/bin/env ${desktopQuote(this.bin)} --launch ${kind}\nIcon=${shortcutIcon}\nTerminal=false\nCategories=Game;\n`;
             GLib.file_set_contents(path(applications, `${APP_ID}.${kind}.desktop`), content);
         }
+        if (warnings.length)
+            console.error(`Could not read some shortcut icons: ${warnings.join('; ')}`);
+        return warnings;
     }
 }

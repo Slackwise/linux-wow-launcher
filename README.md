@@ -33,6 +33,7 @@ Only missing dependencies are requested from the system package manager:
 | --- | --- |
 | Window and downloads | GJS, GTK 4 introspection, curl, tar, xz, coreutils |
 | Proton outside Steam | Existing `umu-run`, or Python 3 for the downloaded portable UMU |
+| Battle.net | Host 32-bit C/Vulkan runtime and graphics libraries matching the installed driver |
 | Windows Archon extraction | 7-Zip (`7zz` or `7z`) |
 
 Ubuntu uses APT (`gjs`, `gir1.2-gtk-4.0`, `curl`, `tar`, `xz-utils`, `coreutils`).
@@ -42,6 +43,29 @@ For optional features, the app installs `python3` on Ubuntu or `python` on
 Arch/CachyOS, and `7zip` on either, only if their commands are missing.
 Fedora uses `python3` and `7zip` for those optional features.
 An existing system UMU skips the portable UMU Python check.
+
+Before installing or launching Battle.net (including its desktop shortcut), the
+app checks the installed packages and asks before adding missing 32-bit runtime
+libraries. A complete setup does not prompt or reinstall anything.
+
+- Ubuntu: `libc6:i386`, `libvulkan1:i386`, and 32-bit counterparts of the installed
+  Mesa/NVIDIA Vulkan packages. Confirmation includes enabling `i386` when needed
+  and refreshing APT indexes. NVIDIA libraries are pinned to the installed native
+  version; a simulated transaction must not remove or upgrade existing packages.
+  If setup fails after enabling `i386`, that package architecture remains enabled.
+- Arch/CachyOS: `lib32-glibc`, `lib32-vulkan-icd-loader`, and matching
+  `lib32-vulkan-radeon`, `lib32-vulkan-intel`, `lib32-vulkan-nouveau`, or
+  `lib32-nvidia-utils`. Enable the `multilib` repository using distro tools first.
+  The app does not edit repositories, refresh pacman indexes, or perform a system
+  upgrade; incompatible package versions require a manual full system update.
+- Fedora: `glibc.i686`, `vulkan-loader.i686`, and counterparts of installed
+  Mesa or RPM Fusion NVIDIA libraries, using existing repositories only.
+  NVIDIA libraries are pinned to the native version. Fedora Atomic setup is manual.
+
+An unrecognized/custom graphics installation requires manual runtime setup;
+the app does not guess a NVIDIA driver branch or install a kernel driver.
+When packaged NVIDIA libraries are present, setup selects their matching
+32-bit counterpart rather than also requiring Mesa's 32-bit Vulkan drivers.
 
 System package installation requires administrator authorization; the base
 installer uses sudo. User-local application files do not need elevated privileges.
@@ -82,6 +106,9 @@ through Proton, and installed CurseForge versions in their selected mode,
 without first opening the launcher window. Use **Application menu >
 Recreate desktop icons** after installing games or deleting
 shortcuts. It recreates the launcher entry, installed-client entries and artwork.
+Battle.net uses its Proton-generated icon when available, and WoW shortcuts use
+icons extracted from their selected executables. If an icon cannot be read, a
+generic icon is used and recreation reports the problem.
 These are standard `.desktop` entries, not
 files copied to the physical desktop (GNOME desktop-icon support is optional).
 Desktop entries refer directly to a content-versioned icon, and installation
@@ -115,6 +142,32 @@ In **External Apps**, select a CurseForge version, then click **Install** and co
 CurseForge downloads use vendor HTTPS without an independently verified
 checksum. In CurseForge, add each WoW game folder manually if it is not detected.
 Installation only happens when requested; opening the launcher does not download it.
+
+### Debugging Battle.net launch
+
+To see UMU and Proton diagnostics live, close Battle.net and run the default
+installed launcher executable directly with its managed prefix and Proton
+(this diagnostic command requires Python 3):
+
+```bash
+root="${XDG_DATA_HOME:-$HOME/.local/share}/linux-wow-launcher"
+proton="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["directory"])' "$root/proton.json")"
+exe="$root/prefix/drive_c/Program Files (x86)/Battle.net/Battle.net Launcher.exe"
+if command -v umu-run >/dev/null; then
+    umu=(umu-run)
+else
+    umu=(python3 "$root/umu/umu-run")
+fi
+(cd "$(dirname "$exe")" && WINEPREFIX="$root/prefix" PROTONPATH="$proton" \
+    GAMEID=umu-default STORE=none "${umu[@]}" "$exe")
+```
+
+The command runs Battle.net and may update its own files. If UMU reports it
+cannot execute its `i386-linux-gnu` helper, check for the host's 32-bit
+loader and Vulkan/graphics drivers. On Ubuntu, `dpkg --print-foreign-architectures`
+shows whether `i386` is enabled. Battle.net browser logs are under
+`prefix/drive_c/users/steamuser/AppData/Local/Battle.net/Logs/`. Logs can
+contain private information; review and redact them before sharing.
 
 ### Startup and update checks
 
