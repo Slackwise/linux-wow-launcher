@@ -11,6 +11,7 @@ const {distroById} = await import('../src/distros/index.js');
 const {CurseForge} = await import('../src/curseforge.js');
 const {extractWindowsIcon} = await import('../src/windows-icons.js');
 const {missingRuntimePackages, validateAptRuntimePlan} = await import('../src/battlenet-runtime.js');
+const {GameProcesses} = await import('../src/game-processes.js');
 
 function assert(condition, message) {
     if (!condition)
@@ -268,6 +269,86 @@ await Promise.resolve().then(async () => {
     const forever = `${temporary}/forever/WowClassic.exe`;
     file(wow, iconExecutable(0xff0000ff));
     file(forever, iconExecutable(0x00ff00ff, true));
+    const proc = `${temporary}/proc`;
+    const processes = new GameProcesses(proc);
+    GLib.mkdir_with_parents(`${backend.prefix}/dosdevices`, 0o700);
+    Gio.File.new_for_path(`${backend.prefix}/dosdevices/z:`).make_symbolic_link('/', null);
+    const processFixture = (pid, executable, cwd, startTime = '100', state = 'S') => {
+        const fields = Array(20).fill('0');
+        fields[0] = state;
+        fields[19] = startTime;
+        file(`${proc}/${pid}/cmdline`, `${executable}\0`);
+        file(`${proc}/${pid}/environ`, `WINEPREFIX=${backend.prefix}\0`);
+        file(`${proc}/${pid}/stat`, `${pid} (Wow.exe) ${fields.join(' ')}\n`);
+        const link = Gio.File.new_for_path(`${proc}/${pid}/cwd`);
+        if (!GLib.file_test(link.get_path(), GLib.FileTest.IS_SYMLINK))
+            link.make_symbolic_link(cwd, null);
+    };
+    processFixture(101, `Z:${wow.replace(/\//g, '\\')}`, GLib.path_get_dirname(wow));
+    processFixture(102, 'WowClassic.exe', GLib.path_get_dirname(forever));
+    processFixture(103, `${temporary}/other/Wow.exe`, temporary);
+    GLib.mkdir_with_parents(`${temporary}/other`, 0o700);
+    processFixture(104, wow, GLib.path_get_dirname(wow), '100', 'Z');
+    const gameExecutables = new Map([['wow', wow], ['forever', forever]]);
+    const detectedGames = processes.scan(gameExecutables);
+    assert(detectedGames.get('wow')?.map(process => process.pid).join() === '101' &&
+        detectedGames.get('forever')?.map(process => process.pid).join() === '102',
+    'Detection must match the game directory and Wine path, not just Wow.exe names or zombie processes');
+    const stopped = [];
+    await processes.stop(wow, detectedGames.get('wow'), async argv => stopped.push(argv));
+    assert(stopped.length === 1 && stopped[0].join(' ') === 'kill -KILL 101',
+        'Force stop must target only the detected selected game PID');
+    processFixture(101, wow, GLib.path_get_dirname(wow), '200');
+    assert(await processes.stop(wow, detectedGames.get('wow'), async argv => stopped.push(argv)) === 0 &&
+        stopped.length === 1, 'Reused PIDs must not be killed');
+    const externalPrefix = `${temporary}/external-prefix`;
+    GLib.mkdir_with_parents(`${externalPrefix}/dosdevices`, 0o700);
+    Gio.File.new_for_path(`${externalPrefix}/dosdevices/c:`).make_symbolic_link(`${temporary}/games with spaces`, null);
+    processFixture(105, 'C:\\_retail_\\Wow.exe', temporary);
+    file(`${proc}/105/environ`, `WINEPREFIX=${externalPrefix}\0`);
+    assert(processes.scan(gameExecutables).get('wow')?.some(process => process.pid === 105),
+        'Games launched by another Wine prefix must use that process drive mappings');
+    throws(() => processes.inspect(0, new Set(['wow.exe'])), 'Invalid game process ID');
+    processes.uid = -1;
+    assert(!processes.scan(gameExecutables).size, 'Other users game processes must not be detected or stopped');
+
+    const guided = new Launcher();
+    let selected = wow;
+    let battleNetInstalled = false;
+    let installs = 0;
+    let opened = 0;
+    guided.clientExe = () => selected;
+    guided.battleNetExe = () => battleNetInstalled ? '/fixture/Battle.net.exe' : null;
+    guided.installBattleNet = async () => { installs++; battleNetInstalled = true; };
+    const setupActions = {
+        choose: async () => { throw new Error('Unexpected setup prompt'); },
+        locate: async () => { selected = wow; },
+        confirmBattleNet: async () => false,
+        openBattleNet: async () => { opened++; },
+    };
+    assert(await guided.ensureGameForLaunch('wow', setupActions), 'Existing games must launch without installing Battle.net');
+    selected = null;
+    setupActions.choose = async () => null;
+    assert(!await guided.ensureGameForLaunch('wow', setupActions) && !installs && !opened,
+        'Cancelling missing-game setup must not install or launch anything');
+    setupActions.choose = async () => 'locate';
+    assert(await guided.ensureGameForLaunch('wow', setupActions) && !installs,
+        'Finding an existing game must continue the requested launch');
+    selected = null;
+    setupActions.choose = async () => 'install';
+    assert(!await guided.ensureGameForLaunch('forever', setupActions) && !installs && !opened,
+        'Battle.net installation requires explicit confirmation');
+    setupActions.confirmBattleNet = async () => true;
+    assert(!await guided.ensureGameForLaunch('forever', setupActions) && installs === 1 && opened === 1,
+        'Confirmed missing-game installation must install Battle.net and open it for game setup');
+    setupActions.confirmBattleNet = async () => { throw new Error('Unexpected Battle.net installation prompt'); };
+    await guided.ensureGameForLaunch('forever', setupActions);
+    assert(installs === 1 && opened === 2, 'Existing Battle.net must not be reinstalled for missing games');
+    battleNetInstalled = false;
+    setupActions.confirmBattleNet = async () => true;
+    guided.installBattleNet = async () => { throw new Error('simulated Battle.net install failure'); };
+    await rejects(() => guided.ensureGameForLaunch('forever', setupActions), 'simulated Battle.net install failure');
+    assert(opened === 2, 'Failed prerequisite installation must not launch Battle.net or the game');
     backend.setClient('wow', wow);
     backend.setClient('forever', forever);
     assert(new Launcher().clientExe('wow') === wow, 'Client selection must persist');

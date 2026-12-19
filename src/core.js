@@ -7,6 +7,7 @@ import {CurseForge} from './curseforge.js';
 import {SelfUpdate} from './self-update.js';
 import {WindowsDrives} from './windows-drives.js';
 import {extractWindowsIcon} from './windows-icons.js';
+import {GameProcesses} from './game-processes.js';
 
 export const APP_ID = 'io.github.Slackwise.LinuxWoWLauncher';
 export const ROOT = GLib.build_filenamev([GLib.get_user_data_dir(), 'linux-wow-launcher']);
@@ -46,7 +47,7 @@ export function isWowTestClient(kind, executable) {
         /^(?:wow|wowclassic)[tb]\.exe$/i.test(GLib.path_get_basename(executable));
 }
 
-const isWowKind = kind => kind === 'wow' || kind === 'forever' || /^wow-[a-z0-9][a-z0-9_]*$/.test(kind);
+export const isWowKind = kind => kind === 'wow' || kind === 'forever' || /^wow-[a-z0-9][a-z0-9_]*$/.test(kind);
 
 export function readJson(filename, fallback = {}) {
     if (!exists(filename))
@@ -248,6 +249,7 @@ export class Launcher {
         this.settings = readJson(CONFIG);
         this.proton = readJson(path(ROOT, 'proton.json'));
         this.prefix = path(ROOT, 'prefix');
+        this.gameProcesses = new GameProcesses();
         this.bin = path(GLib.get_home_dir(), '.local', 'bin', 'linux-wow-launcher');
         this.curseforge = new CurseForge(this, ROOT);
         this.selfUpdate = new SelfUpdate(this, ROOT, installLauncherDesktop);
@@ -581,6 +583,60 @@ export class Launcher {
         if (kind === 'battlenet' && executable)
             await this.ensureBattleNetRuntime();
         return this.prepareLaunch(executable);
+    }
+
+    runningGames() {
+        const kinds = new Set(['wow', 'forever', ...Object.keys(this.settings).filter(isWowKind),
+            ...this.wowVariants().map(variant => variant.kind)]);
+        const executables = new Map();
+        for (const kind of kinds) {
+            const executable = this.clientExe(kind);
+            if (executable)
+                executables.set(kind, executable);
+        }
+        return this.gameProcesses.scan(executables);
+    }
+
+    async stopGame(kind, processes) {
+        if (!isWowKind(kind))
+            throw new Error('Only WoW game processes can be force stopped.');
+        const executable = this.clientExe(kind);
+        if (!executable)
+            throw new Error('The selected game changed. Refresh its location before stopping it.');
+        const stopped = await this.gameProcesses.stop(executable, processes, argv => this.run(argv));
+        this.report(stopped ? `${wowEditionLabel(kind)} force stopped. Unsaved progress may have been lost.` :
+            'The game already exited or changed; no processes were stopped.');
+    }
+
+    async ensureGameForLaunch(kind, actions) {
+        if (!isWowKind(kind))
+            throw new Error(`Unknown WoW edition: ${kind}`);
+        if (this.clientExe(kind))
+            return true;
+        const choice = await actions.choose(kind);
+        if (choice === null) {
+            this.report('Launch cancelled. No setup actions were performed.');
+            return false;
+        }
+        if (choice === 'locate') {
+            await actions.locate(kind);
+            if (this.clientExe(kind))
+                return true;
+            this.report(`${wowEditionLabel(kind)} was not selected. Click Launch again to find its files or install it.`);
+            return false;
+        }
+        if (choice !== 'install')
+            throw new Error(`Unknown game setup action: ${choice}`);
+        if (!this.battleNetExe()) {
+            if (!await actions.confirmBattleNet()) {
+                this.report('Launch cancelled. Battle.net installation was not authorized.');
+                return false;
+            }
+            await this.installBattleNet();
+        }
+        await actions.openBattleNet();
+        this.report(`In Battle.net, select ${wowEditionLabel(kind)} and install it or use Locate Game. Then click Launch again; use Find / locate if its files are outside the managed prefix.`);
+        return false;
     }
 
     async installBattleNet(reinstall = false) {

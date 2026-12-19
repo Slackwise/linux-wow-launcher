@@ -1,7 +1,7 @@
 import Gtk from 'gi://Gtk?version=4.0';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import {APP_ID, ROOT, Launcher, isWowTestClient, launcherIconName, wowEditionGroup, startProcess, finishProcess} from './core.js';
+import {APP_ID, ROOT, Launcher, isWowKind, isWowTestClient, launcherIconName, wowEditionLabel, wowEditionGroup, startProcess, finishProcess} from './core.js';
 import {DriverUpdates} from './drivers.js';
 import {notificationPreview, publishUpdateNotifications} from './notifications.js';
 import {runUpdateChecks, UpdateSchedule} from './update-schedule.js';
@@ -28,12 +28,15 @@ let progressTimer = 0;
 let statusRevision = 0;
 let busy = false;
 const controls = [];
+const buttonContents = new WeakMap();
 const launchControls = [];
 const maintenanceActions = [];
 const itemActions = [];
 const detailActions = [];
 const interactiveAreas = [];
 const running = new Set();
+let runningGames = new Map();
+let gameDetectionError = '';
 const pendingBackgroundMessages = [];
 let drivers;
 let checkingUpdates = false;
@@ -57,7 +60,7 @@ let driverDetails = 'NVIDIA drivers have not been checked yet.';
 const notified = new Map();
 let updateSchedule;
 const variantGroups = [];
-let testClientsCheckbox;
+let testClientsSwitch;
 let restoringTestClients = false;
 let curseforgeDropdown;
 let curseforgeLaunchButton;
@@ -125,7 +128,7 @@ function confirmPackages(packageName, detail = 'Only this missing package and it
 }
 
 async function confirmMaintenance(title, detail, label) {
-    if (running.size)
+    if (running.size || runningGames.size)
         throw new Error('Close launched Windows applications before maintenance.');
     const accepted = await confirm(title, `${detail}\n\nClose Battle.net, WoW, Archon and any other launcher using these files before continuing.`, label);
     if (!accepted)
@@ -143,10 +146,12 @@ function refresh() {
     if (variantGroups.length) {
         const variants = launcher.wowVariants();
         for (const group of variantGroups) {
-            const entries = variants.filter(variant => {
+            let entries = variants.filter(variant => {
                 const test = isWowTestClient(variant.kind, variant.executable);
                 return group.id === 'test' ? test : !test && wowEditionGroup(variant.kind) === group.id;
             });
+            if (group.id === 'classic' && !entries.length)
+                entries = [{kind: 'wow-classic', label: 'WoW Classic (not located)'}];
             const kinds = entries.map(variant => variant.kind);
             if (kinds.join('\n') !== group.kinds.join('\n')) {
                 const selected = group.kinds[group.dropdown.get_selected()];
@@ -157,28 +162,59 @@ function refresh() {
                 group.dropdown.set_selected(index >= 0 ? index : 0);
             }
             group.row.set_visible(group.id === 'classic' || (group.id === 'test' ?
-                testClientsCheckbox.get_active() : entries.length > 0));
+                testClientsSwitch.get_active() : entries.length > 0));
         }
     }
-    for (const [button, kind] of launchControls)
-        button.set_sensitive(!preview && !processing && Boolean(launcher.executable(kind)));
+    for (const [button, kind] of launchControls) {
+        if (isWowKind(kind)) {
+            updateGameButton(button, kind);
+            button.set_sensitive(!preview && !processing && !gameDetectionError);
+        } else {
+            button.set_sensitive(!preview && !processing && Boolean(launcher.executable(kind)));
+        }
+    }
     for (const control of controls)
         control.set_sensitive(!preview && !processing);
-    for (const group of variantGroups)
-        group.button.set_sensitive(!preview && !processing && group.kinds.length > 0);
+    for (const group of variantGroups) {
+        updateGameButton(group.button, group.kinds[group.dropdown.get_selected()]);
+        group.button.set_sensitive(!preview && !processing && !gameDetectionError && group.kinds.length > 0);
+    }
     if (curseforgeLaunchButton) {
         const mode = curseforgeModes[curseforgeDropdown.get_selected()]?.id;
         curseforgeLaunchButton.set_sensitive(!preview && !processing && Boolean(mode && launcher.curseforge.executable(mode)));
     }
     for (const [action, kind] of maintenanceActions)
-        action.set_enabled(!preview && !processing && !running.size && (!kind || Boolean(launcher.executable(kind))));
+        action.set_enabled(!preview && !processing && !running.size && !runningGames.size && (!kind || Boolean(launcher.executable(kind))));
     for (const action of itemActions)
         action.set_enabled(!preview && !processing);
     checkUpdatesAction?.set_enabled(!busy && !checkingUpdates);
     launcherUpdateButton?.set_sensitive(!preview && !busy && !checkingUpdates && Boolean(launcherCheck?.updateAvailable));
-    protonUpdateButton?.set_sensitive(!preview && !busy && !running.size && !checkingUpdates && Boolean(protonCheck?.updateAvailable));
-    umuUpdateButton?.set_sensitive(!preview && !busy && !running.size && !checkingUpdates && Boolean(umuCheck?.updateAvailable));
-    driverUpdateButton?.set_sensitive(!preview && !busy && !running.size && !checkingUpdates && Boolean(driverCheck?.plan));
+    protonUpdateButton?.set_sensitive(!preview && !busy && !running.size && !runningGames.size && !checkingUpdates && Boolean(protonCheck?.updateAvailable));
+    umuUpdateButton?.set_sensitive(!preview && !busy && !running.size && !runningGames.size && !checkingUpdates && Boolean(umuCheck?.updateAvailable));
+    driverUpdateButton?.set_sensitive(!preview && !busy && !running.size && !runningGames.size && !checkingUpdates && Boolean(driverCheck?.plan));
+}
+
+function updateGameButton(button, kind) {
+    const active = (runningGames.get(kind)?.length ?? 0) > 0;
+    setButtonLabel(button, active ? 'Force Stop' : 'Launch');
+    if (active)
+        button.add_css_class('destructive-action');
+    else
+        button.remove_css_class('destructive-action');
+}
+
+function checkRunningGames() {
+    try {
+        runningGames = launcher.runningGames();
+        gameDetectionError = '';
+    } catch (error) {
+        if (gameDetectionError !== error.message) {
+            console.error(error.message);
+            reportBackground(`Could not detect running games: ${error.message}`);
+        }
+        gameDetectionError = error.message;
+    }
+    refresh();
 }
 
 function setNotice(notice, text, show, warning = false) {
@@ -192,7 +228,7 @@ function showProtonCheck(check) {
     protonCheck = check;
     protonDetails = `Installed: ${check.installedVersion ?? 'none'}\nLatest: ${check.latestVersion}\n${check.updateAvailable ? 'A user-local install/update is available.' : 'Proton-CachyOS is up to date.'}`;
     setNotice(protonNotice, `Proton-CachyOS ${check.latestVersion} is available.`, check.updateAvailable);
-    protonUpdateButton.set_label(check.installedVersion ? 'Update' : 'Install');
+    setButtonLabel(protonUpdateButton, check.installedVersion ? 'Update' : 'Install');
     protonUpdateButton.set_visible(check.updateAvailable);
 }
 
@@ -219,7 +255,7 @@ function showDriverCheck(check) {
     const summary = updates ? check.plan ? 'NVIDIA driver updates are available.' : 'NVIDIA updates are available. Update using your distro tools.' :
         'NVIDIA driver setup needs attention.';
     setNotice(driverNotice, summary, updates || missing || install, missing && !check.plan);
-    driverUpdateButton.set_label(install ? 'Install' : 'Update');
+    setButtonLabel(driverUpdateButton, install ? 'Install' : 'Update');
     driverUpdateButton.set_visible(Boolean(check.plan) && (updates || install || missing));
 }
 
@@ -262,7 +298,8 @@ function updateNotice(operation, kind) {
     const row = new Gtk.Box({spacing: 8});
     const label = new Gtk.Label({xalign: 0, wrap: true, hexpand: true});
     const action = button('Update', operation);
-    const details = new Gtk.Button({label: 'Details'});
+    const details = new Gtk.Button({icon_name: 'dialog-information-symbolic', tooltip_text: 'View update details'});
+    details.update_property([Gtk.AccessibleProperty.LABEL], ['View update details']);
     details.connect('clicked', () => showUpdateDetails(kind));
     row.append(label);
     row.append(action);
@@ -434,6 +471,12 @@ async function perform(operation, label = 'Working') {
 }
 
 async function launch(kind) {
+    if (isWowKind(kind)) {
+        if (gameIsRunning(kind))
+            return;
+        if (!await ensureGameForLaunch(kind) || gameIsRunning(kind))
+            return;
+    }
     const {argv, options} = await launcher.prepareKind(kind);
     const process = startProcess(argv, options);
     running.add(process);
@@ -452,6 +495,57 @@ async function launch(kind) {
         running.delete(process);
         refresh();
         app.release();
+    });
+}
+
+function gameIsRunning(kind) {
+    if (!launcher.runningGames().get(kind)?.length)
+        return false;
+    report(`${wowEditionLabel(kind)} is already running.`);
+    return true;
+}
+
+async function gameAction(kind) {
+    const processes = launcher.runningGames().get(kind) ?? [];
+    if (processes.length) {
+        if (await confirm(`Force stop ${wowEditionLabel(kind)}?`,
+            'The selected game processes will be terminated immediately. Unsaved progress or settings may be lost. Battle.net and other games will not be stopped.', 'Force Stop'))
+            await launcher.stopGame(kind, processes);
+        else
+            report('Force stop cancelled. No processes were stopped.');
+        checkRunningGames();
+        return;
+    }
+    await launch(kind);
+}
+
+function chooseGameSetup(kind) {
+    Gtk.init();
+    const dialog = new Gtk.MessageDialog({
+        transient_for: window ?? null, modal: true, message_type: Gtk.MessageType.QUESTION,
+        text: `${wowEditionLabel(kind)} is not installed or located`,
+        secondary_text: 'Find an existing installation, or open Battle.net to install the game. Downloads, copying and system package installation require confirmation.',
+    });
+    dialog.add_button('Cancel', Gtk.ResponseType.CANCEL);
+    dialog.add_button('Find existing files', 1001);
+    dialog.add_button('Install via Battle.net', 1002);
+    dialog.set_default_response(Gtk.ResponseType.CANCEL);
+    return new Promise(resolve => {
+        dialog.connect('response', (_dialog, response) => {
+            dialog.destroy();
+            resolve(response === 1001 ? 'locate' : response === 1002 ? 'install' : null);
+        });
+        dialog.present();
+    });
+}
+
+function ensureGameForLaunch(kind, openBattleNet = () => launch('battlenet')) {
+    return launcher.ensureGameForLaunch(kind, {
+        choose: chooseGameSetup,
+        locate: locateOrMove,
+        confirmBattleNet: () => confirm('Install Battle.net first?',
+            'Battle.net is required to install this game. Its Windows installer, Proton and UMU will be downloaded if missing. Missing system libraries require separate confirmation and authorization.', 'Install Battle.net'),
+        openBattleNet,
     });
 }
 
@@ -534,11 +628,11 @@ async function chooseWindowsVolume(parent, statusLabel) {
     return launcher.windowsDrives.mountReadOnly(selected);
 }
 
-async function chooseInstall() {
+async function chooseInstall(rootKind = 'wow') {
     report('Searching Steam, Faugus and UMU prefixes for WoW...');
     const candidates = await launcher.discoverWowInstalls();
     const dialog = new Gtk.Dialog({
-        title: 'Existing WoW installations', transient_for: window, modal: true,
+        title: 'Existing WoW installations', transient_for: window ?? null, modal: true,
         default_width: 760, default_height: 460,
     });
     dialog.add_button('Cancel', Gtk.ResponseType.CANCEL);
@@ -561,6 +655,7 @@ async function chooseInstall() {
     const searchStatus = new Gtk.Label({label: '', wrap: true, xalign: 0});
     content.append(searchStatus);
     const legacy = Gtk.DropDown.new_from_strings(['Root-level client: World of Warcraft', 'Root-level client: WoW Forever']);
+    legacy.set_selected(rootKind === 'forever' ? 1 : 0);
     content.append(legacy);
     const list = new Gtk.ListBox({selection_mode: Gtk.SelectionMode.SINGLE});
     const scroll = new Gtk.ScrolledWindow({vexpand: true, min_content_height: 220});
@@ -653,8 +748,8 @@ async function chooseInstall() {
     });
 }
 
-async function locateOrMove() {
-    const choice = await chooseInstall();
+async function locateOrMove(kind = 'wow') {
+    const choice = await chooseInstall(kind);
     if (!choice) {
         report('Cancelled. No files were changed.');
         return;
@@ -667,7 +762,7 @@ async function locateOrMove() {
     const plan = await launcher.planWowMove(choice.candidate.root, choice.rootKind);
     if (choice.operation === 'copy') {
         if (await confirmMaintenance('Copy this entire WoW install?',
-            `From: ${plan.source}\nTo: ${plan.destination}\n\nAll editions, shared Data, addons and settings will be copied. The source will not be moved or deleted. Installs containing symbolic links cannot be copied. Destinations are never merged or overwritten.`, 'Copy'))
+            `From: ${plan.source}\nTo: ${plan.destination}\n\nAll editions, shared Data, addons and settings will be copied. The source will not be moved or deleted. Symlinks in Interface and WTF are skipped; links elsewhere prevent copying. Destinations are never merged or overwritten.`, 'Copy'))
             await launcher.copyWowInstall(plan.source, choice.rootKind);
         return;
     }
@@ -829,13 +924,49 @@ function menus() {
 
 function menuButton(model, tooltip, icon = 'view-more-symbolic') {
     const widget = new Gtk.MenuButton({icon_name: icon, tooltip_text: tooltip, menu_model: model});
+    widget.add_css_class('flat');
     widget.update_property([Gtk.AccessibleProperty.LABEL], [tooltip]);
     return widget;
 }
 
-function sectionBox() {
-    return new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 8,
-        margin_top: 8, margin_bottom: 8, margin_start: 10, margin_end: 10});
+function preferencesGroup(title, description) {
+    const group = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 12});
+    const heading = new Gtk.Box({spacing: 12});
+    const labels = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 4, hexpand: true});
+    labels.append(sectionTitle(title));
+    const subtitle = new Gtk.Label({label: description, xalign: 0, wrap: true});
+    subtitle.add_css_class('dim-label');
+    subtitle.add_css_class('launcher-description');
+    labels.append(subtitle);
+    heading.append(labels);
+    group.append(heading);
+    const list = new Gtk.ListBox({selection_mode: Gtk.SelectionMode.NONE, show_separators: true});
+    list.add_css_class('launcher-card');
+    group.append(list);
+    interactiveAreas.push(group);
+    return {group, heading, list};
+}
+
+function actionRow(title, description, icon) {
+    const row = new Gtk.ListBoxRow({activatable: false, selectable: false, focusable: false});
+    const content = new Gtk.Box({spacing: 12});
+    content.add_css_class('launcher-row');
+    content.append(new Gtk.Image({icon_name: icon, pixel_size: 24,
+        accessible_role: Gtk.AccessibleRole.PRESENTATION}));
+    const labels = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 4,
+        hexpand: true, valign: Gtk.Align.CENTER});
+    labels.append(new Gtk.Label({label: title, xalign: 0, wrap: true}));
+    if (description) {
+        const subtitle = new Gtk.Label({label: description, xalign: 0, wrap: true});
+        subtitle.add_css_class('dim-label');
+        subtitle.add_css_class('launcher-description');
+        labels.append(subtitle);
+    }
+    content.append(labels);
+    const actions = new Gtk.Box({spacing: 6, valign: Gtk.Align.CENTER});
+    content.append(actions);
+    row.set_child(content);
+    return {row, labels, actions};
 }
 
 function sectionTitle(label) {
@@ -845,8 +976,16 @@ function sectionTitle(label) {
 }
 
 function button(label, operation, kind) {
-    const widget = new Gtk.Button({label});
-    widget.connect('clicked', () => perform(operation, label));
+    const widget = new Gtk.Button({valign: Gtk.Align.CENTER});
+    const content = new Gtk.Box({spacing: 6, halign: Gtk.Align.CENTER});
+    const image = new Gtk.Image({accessible_role: Gtk.AccessibleRole.PRESENTATION});
+    const text = new Gtk.Label();
+    content.append(image);
+    content.append(text);
+    widget.set_child(content);
+    buttonContents.set(widget, {image, text});
+    setButtonLabel(widget, label);
+    widget.connect('clicked', () => perform(operation, buttonLabel(widget)));
     if (kind)
         launchControls.push([widget, kind]);
     else
@@ -854,22 +993,37 @@ function button(label, operation, kind) {
     return widget;
 }
 
+function buttonLabel(widget) {
+    return buttonContents.get(widget).text.get_label();
+}
+
+function setButtonLabel(widget, label) {
+    const {image, text} = buttonContents.get(widget);
+    const icon = label === 'Launch' ? 'media-playback-start-symbolic' :
+        label === 'Force Stop' ? 'media-playback-stop-symbolic' :
+        label === 'Update' ? 'software-update-available-symbolic' :
+        label.startsWith('Install') ? 'folder-download-symbolic' : 'folder-open-symbolic';
+    text.set_label(label);
+    image.set_from_icon_name(icon);
+    widget.update_property([Gtk.AccessibleProperty.LABEL], [label]);
+}
+
 function variantRow(id, label) {
-    const row = new Gtk.Box({spacing: 10});
-    row.append(new Gtk.Label({label, xalign: 0}));
+    const {row, labels, actions} = actionRow(label, null, 'applications-games-symbolic');
     const dropdown = Gtk.DropDown.new_from_strings(['No installed clients detected']);
-    dropdown.set_hexpand(true);
-    row.append(dropdown);
+    dropdown.update_property([Gtk.AccessibleProperty.LABEL], [`${label} client`]);
+    labels.append(dropdown);
     const group = {id, row, dropdown, kinds: []};
-    group.button = button('Launch', () => launch(group.kinds[dropdown.get_selected()]));
-    row.append(group.button);
+    group.button = button('Launch', () => gameAction(group.kinds[dropdown.get_selected()]));
+    dropdown.connect('notify::selected', () => updateGameButton(group.button, group.kinds[dropdown.get_selected()]));
+    actions.append(group.button);
     variantGroups.push(group);
     return row;
 }
 
 function chooseClient(kind) {
     const chooser = new Gtk.FileChooserNative({
-        title: `Select ${kind === 'wow' ? 'World of Warcraft' : 'World of Warcraft Forever'} executable`,
+        title: `Select ${wowEditionLabel(kind)} executable`,
         transient_for: window, action: Gtk.FileChooserAction.OPEN,
         accept_label: 'Select', cancel_label: 'Cancel',
     });
@@ -935,8 +1089,33 @@ app.connect('activate', () => {
     updateSchedule = new UpdateSchedule();
     drivers = new DriverUpdates(launcher);
     window = new Gtk.ApplicationWindow({
-        application: app, title: 'Linux WoW Launcher', default_width: 620,
+        application: app, title: 'Linux WoW Launcher', default_width: 720, default_height: 760,
     });
+    window.add_css_class('launcher-window');
+    const css = new Gtk.CssProvider();
+    css.load_from_data(`
+        .launcher-window { background-color: @theme_bg_color; }
+        .launcher-card {
+            background-color: @theme_base_color;
+            border: 1px solid alpha(@theme_fg_color, 0.16);
+            border-radius: 12px;
+        }
+        .launcher-card > row { background-color: transparent; }
+        .launcher-card > row:first-child {
+            border-top-left-radius: 12px; border-top-right-radius: 12px;
+        }
+        .launcher-card > row:last-child {
+            border-bottom-left-radius: 12px; border-bottom-right-radius: 12px;
+        }
+        .launcher-row { padding: 12px; min-height: 48px; }
+        .launcher-description { font-size: 0.9em; }
+        .launcher-status {
+            border-top: 1px solid alpha(@theme_fg_color, 0.16);
+            padding: 12px 24px;
+        }
+        .launcher-status progressbar trough { min-height: 6px; }
+    `, -1);
+    Gtk.StyleContext.add_provider_for_display(window.get_display(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
     window.set_icon_name(launcherIconName());
     const menuModels = menus();
     const header = new Gtk.HeaderBar();
@@ -945,86 +1124,83 @@ app.connect('activate', () => {
     header.pack_end(applicationMenu);
     window.set_titlebar(header);
     const box = new Gtk.Box({
-        orientation: Gtk.Orientation.VERTICAL, spacing: 8,
-        margin_top: 12, margin_bottom: 12, margin_start: 16, margin_end: 16,
+        orientation: Gtk.Orientation.VERTICAL, spacing: 24,
+        margin_top: 24, margin_bottom: 24, margin_start: 24, margin_end: 24,
     });
-    const battleNetFrame = new Gtk.Frame();
-    interactiveAreas.push(battleNetFrame);
-    const battleNetBox = sectionBox();
-    battleNetFrame.set_child(battleNetBox);
-    const battleNetRow = new Gtk.Box({spacing: 10});
-    battleNetRow.append(sectionTitle('Battle.net'));
-    battleNetRow.append(button('Install Battle.net', () => launcher.installBattleNet()));
-    battleNetRow.append(button('Launch', () => launch('battlenet'), 'battlenet'));
+    const battleNetSection = preferencesGroup('Battle.net', 'Install and manage Blizzard games with Proton-CachyOS.');
+    const {row: battleNetRow, actions: battleNetActions} = actionRow('Battle.net Launcher',
+        'Sign in, install games, and manage updates.', 'applications-internet-symbolic');
+    battleNetActions.append(button('Install', () => launcher.installBattleNet()));
+    battleNetActions.append(button('Launch', () => launch('battlenet'), 'battlenet'));
     const battleNetMenu = menuButton(menuModels.battleNet, 'Battle.net actions');
-    battleNetRow.append(battleNetMenu);
-    battleNetBox.append(battleNetRow);
-    box.append(battleNetFrame);
-    const gameFrame = new Gtk.Frame();
-    interactiveAreas.push(gameFrame);
-    const gameBox = sectionBox();
-    gameFrame.set_child(gameBox);
-    const gameHeading = new Gtk.Box({spacing: 10});
-    gameHeading.append(sectionTitle('World of Warcraft'));
+    battleNetActions.append(battleNetMenu);
+    battleNetSection.list.append(battleNetRow);
+    box.append(battleNetSection.group);
+    const gameSection = preferencesGroup('World of Warcraft', 'Launch a client, or find an existing installation.');
+    const gameFrame = gameSection.group;
+    const gameBox = gameSection.list;
+    const gameHeading = gameSection.heading;
     gameHeading.append(button('Find / locate...', locateOrMove));
-    gameBox.append(gameHeading);
     const gameMenus = {};
     const gameRows = {};
     for (const [label, kind] of [
         ['Retail', 'wow'],
         ['Forever', 'forever'],
     ]) {
-        const row = new Gtk.Box({spacing: 10});
+        const {row, actions} = actionRow(label, kind === 'wow' ? 'The current live version of World of Warcraft.' :
+            'World of Warcraft Forever client.', 'applications-games-symbolic');
         gameRows[kind] = row;
-        row.append(new Gtk.Label({label, xalign: 0, hexpand: true}));
-        row.append(button('Launch', () => launch(kind), kind));
+        actions.append(button('Launch', () => gameAction(kind), kind));
         gameMenus[kind] = menuButton(menuModels.games[kind], `${label} actions`);
-        row.append(gameMenus[kind]);
+        actions.append(gameMenus[kind]);
         gameBox.append(row);
         gameBox.append(variantRow(kind === 'wow' ? 'retail' : 'forever', `${label} editions`));
     }
     gameBox.append(variantRow('classic', 'Classic'));
     gameBox.append(variantRow('other', 'Other editions'));
-    testClientsCheckbox = new Gtk.CheckButton({label: 'Show PTR / Beta clients', active: launcher.settings.showTestClients === true});
-    testClientsCheckbox.connect('toggled', () => {
-        if (restoringTestClients)
+    testClientsSwitch = new Gtk.Switch({active: launcher.settings.showTestClients === true, valign: Gtk.Align.CENTER});
+    testClientsSwitch.update_property([Gtk.AccessibleProperty.LABEL], ['Show PTR / Beta clients']);
+    testClientsSwitch.connect('notify::active', () => {
+        const show = testClientsSwitch.get_active();
+        if (restoringTestClients || show === (launcher.settings.showTestClients === true))
             return;
         try {
-            launcher.setShowTestClients(testClientsCheckbox.get_active());
+            launcher.setShowTestClients(show);
         } catch (error) {
             console.error(error.message);
             report(`Could not change test client visibility: ${error.message}`);
             restoringTestClients = true;
-            testClientsCheckbox.set_active(launcher.settings.showTestClients === true);
+            testClientsSwitch.set_active(launcher.settings.showTestClients === true);
             restoringTestClients = false;
         }
         refresh();
     });
-    controls.push(testClientsCheckbox);
-    gameBox.append(testClientsCheckbox);
+    controls.push(testClientsSwitch);
+    const testClientsRow = actionRow('Test clients', 'Show installed PTR and Beta editions.', 'applications-games-symbolic');
+    testClientsRow.actions.append(testClientsSwitch);
+    gameBox.append(testClientsRow.row);
     gameBox.append(variantRow('test', 'PTR / Beta'));
     box.append(gameFrame);
-    const externalApps = new Gtk.Frame({label: 'External Apps'});
-    interactiveAreas.push(externalApps);
-    const externalBox = sectionBox();
-    externalApps.set_child(externalBox);
-    const curseforgeRow = new Gtk.Box({spacing: 10});
-    curseforgeRow.append(new Gtk.Label({label: 'CurseForge', xalign: 0}));
+    const externalSection = preferencesGroup('External Apps', 'Addons and companion tools for your WoW installation.');
+    const externalApps = externalSection.group;
+    const externalBox = externalSection.list;
+    const {row: curseforgeRow, labels: curseforgeLabels, actions: curseforgeActions} =
+        actionRow('CurseForge', null, 'applications-utilities-symbolic');
     curseforgeModes = launcher.curseforge.modes();
     curseforgeDropdown = Gtk.DropDown.new_from_strings(curseforgeModes.map(mode => mode.label));
-    curseforgeDropdown.set_hexpand(true);
+    curseforgeDropdown.update_property([Gtk.AccessibleProperty.LABEL], ['CurseForge version']);
     curseforgeDropdown.connect('notify::selected', () => refresh());
-    curseforgeRow.append(curseforgeDropdown);
-    curseforgeRow.append(button('Install', installCurseForge));
+    curseforgeLabels.append(curseforgeDropdown);
+    curseforgeActions.append(button('Install', installCurseForge));
     curseforgeLaunchButton = button('Launch', () => launch(`curseforge-${curseforgeModes[curseforgeDropdown.get_selected()].id}`));
-    curseforgeRow.append(curseforgeLaunchButton);
+    curseforgeActions.append(curseforgeLaunchButton);
     const curseforgeMenu = menuButton(menuModels.curseforge, 'CurseForge actions');
-    curseforgeRow.append(curseforgeMenu);
+    curseforgeActions.append(curseforgeMenu);
     externalBox.append(curseforgeRow);
-    const archonRow = new Gtk.Box({spacing: 10});
-    archonRow.append(new Gtk.Label({label: 'Archon (Windows)', xalign: 0, hexpand: true}));
-    archonRow.append(button('Install / update Archon', () => launcher.installArchon()));
-    archonRow.append(button('Launch', () => launch('archon'), 'archon'));
+    const {row: archonRow, actions: archonActions} = actionRow('Archon', 'Windows companion app, running through Proton.',
+        'application-x-executable-symbolic');
+    archonActions.append(button('Install / update', () => launcher.installArchon()));
+    archonActions.append(button('Launch', () => launch('archon'), 'archon'));
     externalBox.append(archonRow);
     box.append(externalApps);
     launcherNotice = updateNotice(updateLauncher, 'launcher');
@@ -1047,37 +1223,17 @@ app.connect('activate', () => {
     });
     progress = new Gtk.ProgressBar({hexpand: true, opacity: 0, pulse_step: 0.1});
     progress.update_property([Gtk.AccessibleProperty.LABEL], ['Operation in progress; duration unknown']);
-    const footer = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 4,
-        margin_bottom: 12, margin_start: 16, margin_end: 16});
+    const footer = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 8});
+    footer.add_css_class('launcher-status');
     footer.append(status);
     footer.append(progress);
     const scroll = new Gtk.ScrolledWindow({hscrollbar_policy: Gtk.PolicyType.NEVER,
-        vscrollbar_policy: Gtk.PolicyType.AUTOMATIC, propagate_natural_height: true, vexpand: true});
+        vscrollbar_policy: Gtk.PolicyType.AUTOMATIC, vexpand: true});
     scroll.set_child(box);
     const layout = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL});
     layout.append(scroll);
     layout.append(footer);
     window.set_child(layout);
-    const adjustment = scroll.get_vadjustment();
-    let previousContentHeight = 0;
-    let resizePending = false;
-    adjustment.connect('changed', () => {
-        const height = adjustment.get_upper();
-        const grew = height > previousContentHeight;
-        previousContentHeight = height;
-        if (!grew || resizePending || !window.get_visible())
-            return;
-        resizePending = true;
-        GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
-            resizePending = false;
-            const overflow = adjustment.get_upper() - adjustment.get_page_size();
-            if (overflow > 0 && !window.is_maximized() && !window.is_fullscreen()) {
-                const [width, height] = window.get_default_size();
-                window.set_default_size(width, height + Math.ceil(overflow));
-            }
-            return GLib.SOURCE_REMOVE;
-        });
-    });
     window.connect('close-request', () => {
         if (busy) {
             report('Wait for setup to finish before closing the window.');
@@ -1104,10 +1260,15 @@ app.connect('activate', () => {
             const adjustment = scroll.get_vadjustment();
             const monitor = window.get_display().get_monitor_at_surface(window.get_surface());
             const [, naturalHeight] = box.measure(Gtk.Orientation.VERTICAL, scroll.get_width());
-            print(`Window sizing: content=${naturalHeight}, viewport=${adjustment.get_page_size()}, total=${adjustment.get_upper()}, monitor=${monitor?.get_geometry().height ?? 0}`);
-            if (externalApps.get_label() !== 'External Apps' || externalApps.get_child() !== externalBox ||
+            print(`Window sizing: width=${window.get_width()}, content=${naturalHeight}, viewport=${adjustment.get_page_size()}, total=${adjustment.get_upper()}, monitor=${monitor?.get_geometry().height ?? 0}`);
+            if (externalSection.heading.get_first_child().get_first_child().get_label() !== 'External Apps' ||
                 externalBox.get_first_child() !== curseforgeRow || curseforgeRow.get_next_sibling() !== archonRow)
                 throw new Error('External Apps must group CurseForge above Archon.');
+            for (const section of [battleNetSection, gameSection, externalSection]) {
+                if (section.list.get_selection_mode() !== Gtk.SelectionMode.NONE ||
+                    !section.list.get_show_separators() || section.list.get_row_at_index(0).get_activatable())
+                    throw new Error('Preferences lists must separate rows and leave keyboard focus to their controls.');
+            }
             for (const name of ['reset-battlenet', 'reinstall-battlenet', 'select-wow', 'select-forever',
                 'backup-wow', 'restore-wow', 'delete-wow', 'backup-forever', 'restore-forever', 'delete-forever',
                 'locate-curseforge', 'recreate-shortcuts', 'uninstall', 'check-updates']) {
@@ -1167,7 +1328,7 @@ app.connect('activate', () => {
                     {kind: 'wow-future', label: 'WoW Future', executable: '/game/Wow.exe'},
                 ];
                 launcher.setShowTestClients = show => { launcher.settings.showTestClients = show; };
-                testClientsCheckbox.set_active(false);
+                testClientsSwitch.set_active(false);
                 refresh();
                 const classic = variantGroups.find(group => group.id === 'classic');
                 const test = variantGroups.find(group => group.id === 'test');
@@ -1175,10 +1336,15 @@ app.connect('activate', () => {
                 if (classic.kinds.length !== 2 || !classic.button.get_sensitive() ||
                     test.row.get_visible() || other.kinds.join() !== 'wow-future')
                     throw new Error('Production WoW editions are not grouped correctly.');
-                testClientsCheckbox.set_active(true);
+                testClientsSwitch.set_active(true);
                 if (!test.row.get_visible() || test.kinds.length !== 2 || !test.button.get_sensitive())
                     throw new Error('PTR / Beta toggle did not reveal detected test clients.');
-                testClientsCheckbox.set_active(false);
+                launcher.setShowTestClients = () => { throw new Error('simulated preference failure'); };
+                testClientsSwitch.set_active(false);
+                if (!testClientsSwitch.get_active() || !testClientsSwitch.get_state() || launcher.settings.showTestClients !== true)
+                    throw new Error('A failed preference change must restore the test-client switch.');
+                launcher.setShowTestClients = show => { launcher.settings.showTestClients = show; };
+                testClientsSwitch.set_active(false);
                 if (test.row.get_visible())
                     throw new Error('PTR / Beta toggle did not hide test clients.');
                 launcher.wowVariants = originalVariants;
@@ -1188,7 +1354,7 @@ app.connect('activate', () => {
                 else
                     launcher.settings.showTestClients = previousTestSetting;
                 restoringTestClients = true;
-                testClientsCheckbox.set_active(previousTestSetting === true);
+                testClientsSwitch.set_active(previousTestSetting === true);
                 restoringTestClients = false;
                 refresh();
                 const fixture = notificationPreview('proton');
@@ -1231,6 +1397,9 @@ app.connect('activate', () => {
                 const originalVolumes = launcher.windowsDrives.volumes;
                 const originalFind = launcher.windowsDrives.findInstalls;
                 const originalMount = launcher.windowsDrives.mountReadOnly;
+                const originalRunningGames = launcher.runningGames;
+                const originalStopGame = launcher.stopGame;
+                const previousRunningGames = runningGames;
                 const candidate = {root: '/fixture/World of Warcraft', label: 'Windows fixture',
                     clients: {wow: '/fixture/World of Warcraft/_retail_/Wow.exe'}};
                 let volumeChecks = 0;
@@ -1277,6 +1446,65 @@ app.connect('activate', () => {
                             !gameFrame.get_sensitive() ||
                             status.get_label() !== 'Test operation in progress.\nA launched application closed.')
                             throw new Error('Finishing processing must restore controls and preserve status.');
+                        const gameFixture = new Map([['wow', [{pid: 101, startTime: '100'}]]]);
+                        let forceStops = 0;
+                        launcher.runningGames = () => gameFixture;
+                        launcher.stopGame = async (kind, processes) => {
+                            if (kind !== 'wow' || processes[0].pid !== 101)
+                                throw new Error('Force stop selected the wrong game.');
+                            forceStops++;
+                            gameFixture.delete(kind);
+                        };
+                        const messageDialog = text => {
+                            const windows = Gtk.Window.get_toplevels();
+                            return Array.from({length: windows.get_n_items()}, (_, index) => windows.get_item(index))
+                                .find(item => item instanceof Gtk.MessageDialog && item.text === text);
+                        };
+                        checkRunningGames();
+                        const retailButton = launchControls.find(([, kind]) => kind === 'wow')[0];
+                        const foreverButton = launchControls.find(([, kind]) => kind === 'forever')[0];
+                        if (buttonLabel(retailButton) !== 'Force Stop' || !retailButton.has_css_class('destructive-action') ||
+                            buttonContents.get(retailButton).image.get_icon_name() !== 'media-playback-stop-symbolic' ||
+                            buttonLabel(foreverButton) !== 'Launch')
+                            throw new Error('Only the detected game must show Force Stop.');
+                        const cancelledStop = gameAction('wow');
+                        await idle();
+                        messageDialog('Force stop World of Warcraft?').response(Gtk.ResponseType.CANCEL);
+                        await cancelledStop;
+                        if (forceStops || buttonLabel(retailButton) !== 'Force Stop')
+                            throw new Error('Force Stop cancellation must leave the game running.');
+                        const acceptedStop = gameAction('wow');
+                        await idle();
+                        messageDialog('Force stop World of Warcraft?').response(Gtk.ResponseType.ACCEPT);
+                        await acceptedStop;
+                        if (forceStops !== 1 || buttonLabel(retailButton) !== 'Launch' || retailButton.has_css_class('destructive-action') ||
+                            buttonContents.get(retailButton).image.get_icon_name() !== 'media-playback-start-symbolic')
+                            throw new Error('A confirmed stop must restore Launch.');
+                        const originalEnsureGame = launcher.ensureGameForLaunch;
+                        const originalPrepareKind = launcher.prepareKind;
+                        try {
+                            launcher.ensureGameForLaunch = async () => {
+                                gameFixture.set('wow', [{pid: 101, startTime: '100'}]);
+                                return true;
+                            };
+                            launcher.prepareKind = async () => { throw new Error('A game found running during setup must not launch twice.'); };
+                            await launch('wow');
+                        } finally {
+                            launcher.ensureGameForLaunch = originalEnsureGame;
+                            launcher.prepareKind = originalPrepareKind;
+                            gameFixture.delete('wow');
+                        }
+                        for (const [response, expected] of [[1001, 'locate'], [1002, 'install'], [Gtk.ResponseType.CANCEL, null]]) {
+                            const setup = chooseGameSetup('forever');
+                            await idle();
+                            messageDialog('World of Warcraft Forever is not installed or located').response(response);
+                            if (await setup !== expected)
+                                throw new Error('Game setup prompt returned an incorrect action.');
+                        }
+                        launcher.runningGames = originalRunningGames;
+                        launcher.stopGame = originalStopGame;
+                        runningGames = previousRunningGames;
+                        refresh();
                         await perform(async () => { throw new Error('simulated operation failure'); }, 'Test failure');
                         if (progress.get_opacity() !== 0 || !applicationMenu.get_sensitive() ||
                             status.get_label() !== 'Error: simulated operation failure')
@@ -1375,6 +1603,9 @@ app.connect('activate', () => {
                         launcher.windowsDrives.volumes = originalVolumes;
                         launcher.windowsDrives.findInstalls = originalFind;
                         launcher.windowsDrives.mountReadOnly = originalMount;
+                        launcher.runningGames = originalRunningGames;
+                        launcher.stopGame = originalStopGame;
+                        runningGames = previousRunningGames;
                     }
                 };
                 checkPicker().then(() => {
@@ -1391,6 +1622,11 @@ app.connect('activate', () => {
             return GLib.SOURCE_REMOVE;
         });
     } else if (!preview) {
+        checkRunningGames();
+        GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 2, () => {
+            checkRunningGames();
+            return GLib.SOURCE_CONTINUE;
+        });
         checkScheduledUpdates();
         GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 60, () => {
             checkScheduledUpdates();
@@ -1403,6 +1639,17 @@ if (args[0] === '--launch') {
     let failed = false;
     await Promise.resolve().then(async () => {
         const backend = new Launcher(report, confirmPackages);
+        launcher = backend;
+        if (isWowKind(args[1])) {
+            runningGames = backend.runningGames();
+            if (gameIsRunning(args[1]))
+                return;
+            if (!await ensureGameForLaunch(args[1], async () => {
+                const {argv, options} = await backend.prepareKind('battlenet');
+                await backend.run(argv, options);
+            }) || gameIsRunning(args[1]))
+                return;
+        }
         const {argv, options} = await backend.prepareKind(args[1]);
         await backend.run(argv, options);
         backend.shortcuts();

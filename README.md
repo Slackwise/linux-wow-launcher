@@ -82,8 +82,13 @@ working unprivileged namespaces; locked-down container environments may not work
 
 ## Use
 
+The GTK interface follows GNOME's preferences layout: grouped, rounded lists
+with symbolic icons, contextual action menus, and a persistent progress area.
+It uses the current GTK theme, including dark and high-contrast themes, without
+requiring libadwaita. The window scrolls as more clients or update notices appear.
+
 1. Open **Linux WoW Launcher** from the application menu.
-2. Click **Install Battle.net**. The latest stable generic x86_64
+2. Click **Install** in the **Battle.net** section. The latest stable generic x86_64
    Proton-CachyOS SLR build and portable UMU are downloaded if absent.
    Complete Blizzard's Windows setup and close Battle.net to finish the operation.
 3. Launch Battle.net and install whichever WoW editions you want there.
@@ -96,7 +101,7 @@ working unprivileged namespaces; locked-down container environments may not work
    to show them and create their application-menu shortcuts. The preference is
    remembered. Use **Find / locate** for other install locations. The launcher
    does not download the games itself.
-5. In **External Apps**, click **Install / update Archon**. Like the referenced
+5. In **External Apps**, click **Install / update** beside **Archon**. Like the referenced
    [Archon updater](https://github.com/Slackwise/archon-linux-updater), this
    extracts the Windows NSIS installer and its `$PLUGINSDIR/app-64.7z` payload.
    It runs the resulting Windows Archon executable through the same Proton prefix.
@@ -108,6 +113,19 @@ Recreate desktop icons** after installing games or deleting
 shortcuts. It recreates the launcher entry, installed-client entries and artwork.
 Proton launches use `run` rather than `waitforexitandrun`, so WoW and external
 Windows apps can start while Battle.net is open in the shared prefix.
+
+Game **Launch** buttons remain available when files are missing. They offer
+**Find existing files** or **Install via Battle.net**; installing Battle.net
+first requires confirmation, and missing system packages have their own
+authorization prompts. Existing games do not require Battle.net installation
+to launch directly. After installing a game through Battle.net, click Launch
+again; use Find / locate if its files are outside the managed prefix.
+
+The app checks for running selected games every two seconds, including games
+started outside this app. Their buttons change to **Force Stop**. Stopping
+requires confirmation, terminates only matching game processes owned by your
+user, and can lose unsaved progress or settings. Battle.net and other games
+are not stopped. Process identity is rechecked before sending the stop signal.
 
 Copying or selecting WoW files does not register them in Battle.net's install
 database. In Battle.net, select the corresponding game and use **Locate Game**,
