@@ -1,10 +1,10 @@
 import Gtk from 'gi://Gtk?version=4.0';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import {APP_ID, ROOT, Launcher, startProcess, finishProcess} from './core.js';
+import {APP_ID, ROOT, Launcher, isWowTestClient, wowEditionGroup, startProcess, finishProcess} from './core.js';
 import {DriverUpdates} from './drivers.js';
 import {notificationPreview, publishUpdateNotifications} from './notifications.js';
-import {UpdateSchedule} from './update-schedule.js';
+import {runUpdateChecks, UpdateSchedule} from './update-schedule.js';
 
 const args = ARGV;
 const smokeTest = args.includes('--smoke-test');
@@ -13,7 +13,7 @@ const previewScenario = previewArgument?.slice('--test-update-notifications='.le
 const preview = previewArgument ? notificationPreview(previewScenario) : null;
 if ((args[0] === '--launch' && args.length !== 2) ||
     (args[0] !== '--launch' && args.some(arg => arg !== '--smoke-test' && arg !== previewArgument))) {
-    printerr('Usage: linux-wow-launcher [--launch battlenet|archon|wow|forever]');
+    printerr('Usage: linux-wow-launcher [--launch <application>]');
     imports.system.exit(2);
 }
 const app = new Gtk.Application({
@@ -31,20 +31,30 @@ const running = new Set();
 let drivers;
 let checkingUpdates = false;
 let checkUpdatesAction;
+let launcherCheck;
 let protonCheck;
 let umuCheck;
 let driverCheck;
 let protonUpdateButton;
+let launcherUpdateButton;
 let umuUpdateButton;
 let driverUpdateButton;
 let protonNotice;
+let launcherNotice;
 let umuNotice;
 let driverNotice;
 let protonDetails = 'Proton-CachyOS has not been checked yet.';
+let launcherDetails = 'Linux WoW Launcher has not been checked yet.';
 let umuDetails = 'UMU has not been checked yet.';
 let driverDetails = 'NVIDIA drivers have not been checked yet.';
 const notified = new Map();
 let updateSchedule;
+const variantGroups = [];
+let testClientsCheckbox;
+let restoringTestClients = false;
+let curseforgeDropdown;
+let curseforgeLaunchButton;
+let curseforgeModes = [];
 
 function report(message) {
     print(message);
@@ -86,14 +96,41 @@ async function confirmMaintenance(title, detail, label) {
 }
 
 function refresh() {
+    if (variantGroups.length) {
+        const variants = launcher.wowVariants();
+        for (const group of variantGroups) {
+            const entries = variants.filter(variant => {
+                const test = isWowTestClient(variant.kind, variant.executable);
+                return group.id === 'test' ? test : !test && wowEditionGroup(variant.kind) === group.id;
+            });
+            const kinds = entries.map(variant => variant.kind);
+            if (kinds.join('\n') !== group.kinds.join('\n')) {
+                const selected = group.kinds[group.dropdown.get_selected()];
+                group.kinds = kinds;
+                group.dropdown.set_model(Gtk.StringList.new(entries.length ?
+                    entries.map(variant => variant.label) : ['No installed clients detected']));
+                const index = kinds.indexOf(selected);
+                group.dropdown.set_selected(index >= 0 ? index : 0);
+            }
+            group.row.set_visible(group.id === 'classic' || (group.id === 'test' ?
+                testClientsCheckbox.get_active() : entries.length > 0));
+        }
+    }
     for (const [button, kind] of launchControls)
         button.set_sensitive(!preview && !busy && Boolean(launcher.executable(kind)));
     for (const control of controls)
         control.set_sensitive(!preview && !busy);
+    for (const group of variantGroups)
+        group.button.set_sensitive(!preview && !busy && group.kinds.length > 0);
+    if (curseforgeLaunchButton) {
+        const mode = curseforgeModes[curseforgeDropdown.get_selected()]?.id;
+        curseforgeLaunchButton.set_sensitive(!preview && !busy && Boolean(mode && launcher.curseforge.executable(mode)));
+    }
     for (const [action, kind] of maintenanceActions)
         action.set_enabled(!preview && !busy && !running.size &&
             (action.get_name() !== 'uninstall' || !checkingUpdates) && (!kind || Boolean(launcher.executable(kind))));
     checkUpdatesAction?.set_enabled(!busy && !checkingUpdates);
+    launcherUpdateButton?.set_sensitive(!preview && !busy && !checkingUpdates && Boolean(launcherCheck?.updateAvailable));
     protonUpdateButton?.set_sensitive(!preview && !busy && !running.size && !checkingUpdates && Boolean(protonCheck?.updateAvailable));
     umuUpdateButton?.set_sensitive(!preview && !busy && !running.size && !checkingUpdates && Boolean(umuCheck?.updateAvailable));
     driverUpdateButton?.set_sensitive(!preview && !busy && !running.size && !checkingUpdates && Boolean(driverCheck?.plan));
@@ -112,6 +149,13 @@ function showProtonCheck(check) {
     setNotice(protonNotice, `Proton-CachyOS ${check.latestVersion} is available.`, check.updateAvailable);
     protonUpdateButton.set_label(check.installedVersion ? 'Update' : 'Install');
     protonUpdateButton.set_visible(check.updateAvailable);
+}
+
+function showLauncherCheck(check) {
+    launcherCheck = check;
+    launcherDetails = `Installed: ${check.installedVersion ?? 'unknown (source or older installation)'}\nLatest: ${check.latestVersion}\n${check.updateAvailable ? 'A user-local update is available. Restart after installing.' : 'Linux WoW Launcher is up to date.'}`;
+    setNotice(launcherNotice, `Linux WoW Launcher ${check.latestVersion} is available.`, check.updateAvailable);
+    launcherUpdateButton.set_visible(check.updateAvailable);
 }
 
 function showUmuCheck(check) {
@@ -137,7 +181,11 @@ function showDriverCheck(check) {
 function showCheckFailure(kind, error) {
     const message = error.message ?? String(error);
     console.error(message);
-    if (kind === 'proton') {
+    if (kind === 'launcher') {
+        launcherDetails = `Launcher update check failed: ${message}`;
+        launcherUpdateButton.set_visible(false);
+        setNotice(launcherNotice, 'Launcher update check failed. View details.', true, true);
+    } else if (kind === 'proton') {
         protonDetails = `Proton update check failed: ${message}`;
         protonUpdateButton.set_visible(false);
         setNotice(protonNotice, 'Proton update check failed. View details.', true, true);
@@ -156,8 +204,8 @@ function showUpdateDetails(kind) {
     window.present();
     const dialog = new Gtk.MessageDialog({
         transient_for: window, modal: true, message_type: Gtk.MessageType.INFO,
-        text: kind === 'proton' ? 'Proton-CachyOS updates' : kind === 'umu' ? 'UMU updates' : kind === 'driver' ? 'NVIDIA driver updates' : 'Update check details',
-        secondary_text: kind === 'proton' ? protonDetails : kind === 'umu' ? umuDetails : kind === 'driver' ? driverDetails : `${protonDetails}\n\n${umuDetails}\n\n${driverDetails}`,
+        text: kind === 'launcher' ? 'Linux WoW Launcher updates' : kind === 'proton' ? 'Proton-CachyOS updates' : kind === 'umu' ? 'UMU updates' : kind === 'driver' ? 'NVIDIA driver updates' : 'Update check details',
+        secondary_text: kind === 'launcher' ? launcherDetails : kind === 'proton' ? protonDetails : kind === 'umu' ? umuDetails : kind === 'driver' ? driverDetails : `${launcherDetails}\n\n${protonDetails}\n\n${umuDetails}\n\n${driverDetails}`,
         buttons: Gtk.ButtonsType.CLOSE,
     });
     dialog.connect('response', () => dialog.destroy());
@@ -186,19 +234,26 @@ async function checkUpdates() {
     if (checkingUpdates)
         return;
     checkingUpdates = true;
+    launcherCheck = null;
     protonCheck = null;
     umuCheck = null;
     driverCheck = null;
     protonDetails = 'Checking latest Proton-CachyOS release...';
+    launcherDetails = 'Checking latest Linux WoW Launcher release...';
     umuDetails = 'Checking UMU...';
     driverDetails = 'Checking NVIDIA graphics and distro packages...';
     setNotice(protonNotice, '', false);
+    setNotice(launcherNotice, '', false);
     setNotice(umuNotice, '', false);
     setNotice(driverNotice, '', false);
     app.hold();
     refresh();
     try {
         if (preview) {
+            if (preview.launcherError)
+                showCheckFailure('launcher', preview.launcherError);
+            else
+                showLauncherCheck(preview.launcher);
             if (preview.protonError)
                 showCheckFailure('proton', preview.protonError);
             else
@@ -213,17 +268,34 @@ async function checkUpdates() {
                 showDriverCheck(preview.driver);
             notified.clear();
         } else {
-            await Promise.all([
-                launcher.checkProtonUpdate().then(showProtonCheck, error => showCheckFailure('proton', error)),
-                launcher.checkUmuUpdate().then(showUmuCheck, error => showCheckFailure('umu', error)),
-                drivers.check().then(showDriverCheck, error => showCheckFailure('driver', error)),
-            ]);
+            await runUpdateChecks(
+                () => launcher.selfUpdate.check().then(showLauncherCheck, error => showCheckFailure('launcher', error)),
+                [
+                    () => launcher.checkProtonUpdate().then(showProtonCheck, error => showCheckFailure('proton', error)),
+                    () => launcher.checkUmuUpdate().then(showUmuCheck, error => showCheckFailure('umu', error)),
+                    () => drivers.check().then(showDriverCheck, error => showCheckFailure('driver', error)),
+                ]);
         }
-        publishUpdateNotifications(app, protonCheck, driverCheck, notified, Boolean(preview), umuCheck);
+        publishUpdateNotifications(app, protonCheck, driverCheck, notified, Boolean(preview), umuCheck, launcherCheck);
     } finally {
         checkingUpdates = false;
         refresh();
         app.release();
+    }
+}
+
+async function updateLauncher() {
+    if (preview)
+        throw new Error('Notification previews cannot install software.');
+    const check = launcherCheck;
+    if (!check?.updateAvailable)
+        throw new Error('Check for launcher updates first.');
+    if (await confirm('Update Linux WoW Launcher?',
+        `Installed: ${check.installedVersion ?? 'unknown'}\nLatest: ${check.latestVersion}\n\nThe verified release replaces user-local launcher files. Games, settings and compatibility tools are preserved. Restart the launcher to use the update.`, 'Install update')) {
+        await launcher.selfUpdate.install(check.release);
+        showLauncherCheck({...check, installedVersion: check.latestVersion, updateAvailable: false});
+        publishUpdateNotifications(app, protonCheck, driverCheck, notified, false, umuCheck, launcherCheck);
+        report(`Linux WoW Launcher ${check.latestVersion} installed. Restart the launcher to use it.`);
     }
 }
 
@@ -307,10 +379,10 @@ async function perform(operation) {
 }
 
 async function launch(kind) {
-    const {argv, options} = await launcher.prepareLaunch(launcher.executable(kind));
+    const {argv, options} = await launcher.prepareKind(kind);
     const process = startProcess(argv, options);
     running.add(process);
-    report(`Started ${kind}. First launch may download the Steam runtime.`);
+    report(`Started ${kind}.${['curseforge-native', 'curseforge-appimage'].includes(kind) ? '' : ' First launch may download the Steam runtime.'}`);
     app.hold();
     finishProcess(process).then(() => report(`${kind} closed.`), error => {
         console.error(error.message);
@@ -326,6 +398,20 @@ async function launch(kind) {
         refresh();
         app.release();
     });
+}
+
+async function installCurseForge() {
+    const mode = curseforgeModes[curseforgeDropdown.get_selected()];
+    if (!mode)
+        throw new Error('Select a CurseForge version.');
+    const detail = mode.id === 'native' ?
+        'The official Ubuntu package and its dependencies will be installed system-wide with administrator authorization. Its package scripts run as root.' :
+        mode.id === 'appimage' ?
+            'The official Linux AppImage will be stored in your user-local launcher directory. CurseForge officially supports Ubuntu; other distributions may not work.' :
+            'The official Windows installer will run through Proton in the launcher-owned prefix. Windows compatibility is not guaranteed.';
+    if (await confirmMaintenance('Install CurseForge?',
+        `${detail}\n\nThe vendor download is delivered over HTTPS; no independent checksum is supplied. In CurseForge, add each WoW game folder manually if it is not detected.`, 'Install'))
+        await launcher.curseforge.install(mode.id);
 }
 
 function chooseFolder(parent) {
@@ -579,9 +665,10 @@ function utilitiesMenu() {
         });
     });
     app.add_action(checkUpdatesAction);
-    updates.append('Check Proton, UMU and NVIDIA updates', 'app.check-updates');
+    updates.append('Check launcher, Proton, UMU and NVIDIA updates', 'app.check-updates');
     for (const [name, kind, label] of [
         ['show-update-details', 'all', 'View update details'],
+        ['show-launcher-updates', 'launcher', null],
         ['show-proton-updates', 'proton', null], ['show-umu-updates', 'umu', null], ['show-driver-updates', 'driver', null],
     ]) {
         const action = new Gio.SimpleAction({name});
@@ -604,6 +691,19 @@ function button(label, operation, kind) {
     return widget;
 }
 
+function variantRow(id, label) {
+    const row = new Gtk.Box({spacing: 10});
+    row.append(new Gtk.Label({label, xalign: 0}));
+    const dropdown = Gtk.DropDown.new_from_strings(['No installed clients detected']);
+    dropdown.set_hexpand(true);
+    row.append(dropdown);
+    const group = {id, row, dropdown, kinds: []};
+    group.button = button('Launch', () => launch(group.kinds[dropdown.get_selected()]));
+    row.append(group.button);
+    variantGroups.push(group);
+    return row;
+}
+
 function chooseClient(kind) {
     const chooser = new Gtk.FileChooserNative({
         title: `Select ${kind === 'wow' ? 'World of Warcraft' : 'World of Warcraft Forever'} executable`,
@@ -624,6 +724,33 @@ function chooseClient(kind) {
                         throw new Error('Select a local file.');
                     launcher.setClient(kind, filename);
                     report('Client saved; desktop shortcut and Archon discovery path configured.');
+                }
+                resolve();
+            } catch (error) {
+                reject(error);
+            } finally {
+                chooser.destroy();
+            }
+        });
+        chooser.show();
+    });
+}
+
+function chooseCurseForge() {
+    const chooser = new Gtk.FileChooserNative({
+        title: 'Select CurseForge.exe in the launcher Wine prefix',
+        transient_for: window, action: Gtk.FileChooserAction.OPEN,
+        accept_label: 'Select', cancel_label: 'Cancel',
+    });
+    return new Promise((resolve, reject) => {
+        chooser.connect('response', (_dialog, response) => {
+            try {
+                if (response === Gtk.ResponseType.ACCEPT) {
+                    const filename = chooser.get_file()?.get_path();
+                    if (!filename)
+                        throw new Error('Select a local file.');
+                    launcher.setCurseforgeWindows(filename);
+                    report('Windows CurseForge executable saved.');
                 }
                 resolve();
             } catch (error) {
@@ -663,19 +790,75 @@ app.connect('activate', () => {
     box.append(new Gtk.Label({
         label: 'User-local Proton-CachyOS | No Steam required', xalign: 0,
     }));
-    const rows = [
-        ['Battle.net', 'Install Battle.net', () => launcher.installBattleNet(), 'battlenet'],
-        ['Archon (Windows)', 'Install / update Archon', () => launcher.installArchon(), 'archon'],
-        ['World of Warcraft', 'Select WoW .exe', () => chooseClient('wow'), 'wow'],
-        ['World of Warcraft Forever', 'Select Forever .exe', () => chooseClient('forever'), 'forever'],
-    ];
-    for (const [name, installLabel, install, kind] of rows) {
+    const battleNetRow = new Gtk.Box({spacing: 10});
+    battleNetRow.append(new Gtk.Label({label: 'Battle.net', xalign: 0, hexpand: true}));
+    battleNetRow.append(button('Install Battle.net', () => launcher.installBattleNet()));
+    battleNetRow.append(button('Launch', () => launch('battlenet'), 'battlenet'));
+    box.append(battleNetRow);
+    const gameHeading = new Gtk.Box({spacing: 10});
+    const gameTitle = new Gtk.Label({label: 'World of Warcraft', xalign: 0, hexpand: true});
+    gameTitle.add_css_class('heading');
+    gameHeading.append(gameTitle);
+    gameHeading.append(button('Find / locate...', locateOrMove));
+    box.append(gameHeading);
+    for (const [label, selectLabel, kind] of [
+        ['Retail', 'Select WoW .exe', 'wow'],
+        ['Forever', 'Select Forever .exe', 'forever'],
+    ]) {
         const row = new Gtk.Box({spacing: 10});
-        row.append(new Gtk.Label({label: name, xalign: 0, hexpand: true}));
-        row.append(button(installLabel, install));
+        row.append(new Gtk.Label({label, xalign: 0, hexpand: true}));
+        row.append(button(selectLabel, () => chooseClient(kind)));
         row.append(button('Launch', () => launch(kind), kind));
         box.append(row);
+        box.append(variantRow(kind === 'wow' ? 'retail' : 'forever', `${label} editions`));
     }
+    box.append(variantRow('classic', 'Classic'));
+    box.append(variantRow('other', 'Other editions'));
+    testClientsCheckbox = new Gtk.CheckButton({label: 'Show PTR / Beta clients', active: launcher.settings.showTestClients === true});
+    testClientsCheckbox.connect('toggled', () => {
+        if (restoringTestClients)
+            return;
+        try {
+            launcher.setShowTestClients(testClientsCheckbox.get_active());
+        } catch (error) {
+            console.error(error.message);
+            report(`Could not change test client visibility: ${error.message}`);
+            restoringTestClients = true;
+            testClientsCheckbox.set_active(launcher.settings.showTestClients === true);
+            restoringTestClients = false;
+        }
+        refresh();
+    });
+    controls.push(testClientsCheckbox);
+    box.append(testClientsCheckbox);
+    box.append(variantRow('test', 'PTR / Beta'));
+    const externalApps = new Gtk.Frame({label: 'External Apps'});
+    const externalBox = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 10,
+        margin_top: 12, margin_bottom: 12, margin_start: 12, margin_end: 12});
+    externalApps.set_child(externalBox);
+    const curseforgeRow = new Gtk.Box({spacing: 10});
+    curseforgeRow.append(new Gtk.Label({label: 'CurseForge', xalign: 0}));
+    curseforgeModes = launcher.curseforge.modes();
+    curseforgeDropdown = Gtk.DropDown.new_from_strings(curseforgeModes.map(mode => mode.label));
+    curseforgeDropdown.set_hexpand(true);
+    curseforgeDropdown.connect('notify::selected', () => refresh());
+    curseforgeRow.append(curseforgeDropdown);
+    curseforgeRow.append(button('Install', installCurseForge));
+    curseforgeLaunchButton = button('Launch', () => launch(`curseforge-${curseforgeModes[curseforgeDropdown.get_selected()].id}`));
+    curseforgeRow.append(curseforgeLaunchButton);
+    externalBox.append(curseforgeRow);
+    const locateCurseForge = button('Locate Windows CurseForge...', chooseCurseForge);
+    locateCurseForge.set_halign(Gtk.Align.END);
+    externalBox.append(locateCurseForge);
+    const archonRow = new Gtk.Box({spacing: 10});
+    archonRow.append(new Gtk.Label({label: 'Archon (Windows)', xalign: 0, hexpand: true}));
+    archonRow.append(button('Install / update Archon', () => launcher.installArchon()));
+    archonRow.append(button('Launch', () => launch('archon'), 'archon'));
+    externalBox.append(archonRow);
+    box.append(externalApps);
+    launcherNotice = updateNotice(updateLauncher, 'launcher');
+    launcherUpdateButton = launcherNotice.action;
+    box.append(launcherNotice.bar);
     protonNotice = updateNotice(updateProton, 'proton');
     umuNotice = updateNotice(updateUmu, 'umu');
     driverNotice = updateNotice(updateDriver, 'driver');
@@ -691,7 +874,9 @@ app.connect('activate', () => {
         xalign: 0, wrap: true, selectable: true, vexpand: true, valign: Gtk.Align.END,
     });
     box.append(status);
-    window.set_child(box);
+    const scroll = new Gtk.ScrolledWindow({hscrollbar_policy: Gtk.PolicyType.NEVER, vscrollbar_policy: Gtk.PolicyType.AUTOMATIC});
+    scroll.set_child(box);
+    window.set_child(scroll);
     window.connect('close-request', () => {
         if (busy) {
             report('Wait for setup to finish before closing the window.');
@@ -701,12 +886,24 @@ app.connect('activate', () => {
     });
     refresh();
     window.present();
+    if (!preview && !smokeTest) {
+        try {
+            launcher.shortcuts();
+        } catch (error) {
+            console.error(error.message);
+            report(`Could not create desktop shortcuts: ${error.message}`);
+        }
+    }
     if (preview)
         checkUpdates().catch(error => report(`Notification preview failed: ${error.message}`));
     if (smokeTest) {
         GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
             if (!window.get_visible())
                 throw new Error('GTK window did not open.');
+            if (externalApps.get_label() !== 'External Apps' || externalApps.get_child() !== externalBox ||
+                externalBox.get_first_child() !== curseforgeRow || curseforgeRow.get_next_sibling() !== locateCurseForge ||
+                locateCurseForge.get_next_sibling() !== archonRow)
+                throw new Error('External Apps must group CurseForge above Archon.');
             for (const name of ['reset-battlenet', 'reinstall-battlenet', 'locate-wow', 'backup-wow', 'restore-wow', 'delete-wow', 'recreate-shortcuts', 'uninstall', 'check-updates']) {
                 if (!app.lookup_action(name))
                     throw new Error(`Utility action is missing: ${name}`);
@@ -715,6 +912,41 @@ app.connect('activate', () => {
             if (!utilities.get_popover()?.get_visible())
                 throw new Error('Utilities menu did not open.');
             if (!preview) {
+                const originalVariants = launcher.wowVariants;
+                const originalToggle = launcher.setShowTestClients;
+                const previousTestSetting = launcher.settings.showTestClients;
+                launcher.wowVariants = () => [
+                    {kind: 'wow-classic_era', label: 'WoW Classic Era', executable: '/game/WowClassic.exe'},
+                    {kind: 'wow-classic_anniversary', label: 'WoW Classic Anniversary', executable: '/game/WowClassic.exe'},
+                    {kind: 'wow-retail_ptr', label: 'WoW Retail PTR', executable: '/game/WowT.exe'},
+                    {kind: 'wow-classic_beta', label: 'WoW Classic Beta', executable: '/game/WowClassicB.exe'},
+                    {kind: 'wow-future', label: 'WoW Future', executable: '/game/Wow.exe'},
+                ];
+                launcher.setShowTestClients = show => { launcher.settings.showTestClients = show; };
+                testClientsCheckbox.set_active(false);
+                refresh();
+                const classic = variantGroups.find(group => group.id === 'classic');
+                const test = variantGroups.find(group => group.id === 'test');
+                const other = variantGroups.find(group => group.id === 'other');
+                if (classic.kinds.length !== 2 || !classic.button.get_sensitive() ||
+                    test.row.get_visible() || other.kinds.join() !== 'wow-future')
+                    throw new Error('Production WoW editions are not grouped correctly.');
+                testClientsCheckbox.set_active(true);
+                if (!test.row.get_visible() || test.kinds.length !== 2 || !test.button.get_sensitive())
+                    throw new Error('PTR / Beta toggle did not reveal detected test clients.');
+                testClientsCheckbox.set_active(false);
+                if (test.row.get_visible())
+                    throw new Error('PTR / Beta toggle did not hide test clients.');
+                launcher.wowVariants = originalVariants;
+                launcher.setShowTestClients = originalToggle;
+                if (previousTestSetting === undefined)
+                    delete launcher.settings.showTestClients;
+                else
+                    launcher.settings.showTestClients = previousTestSetting;
+                restoringTestClients = true;
+                testClientsCheckbox.set_active(previousTestSetting === true);
+                restoringTestClients = false;
+                refresh();
                 const fixture = notificationPreview('proton');
                 showProtonCheck(fixture.proton);
                 if (!protonNotice.bar.get_revealed())
@@ -733,12 +965,17 @@ app.connect('activate', () => {
                     throw new Error('Uninstall confirmation did not open.');
                 uninstallDialog.response(Gtk.ResponseType.CANCEL);
             } else {
+                if (launcherNotice.bar.get_visible() !== Boolean(preview.launcherError || preview.launcher?.updateAvailable))
+                    throw new Error('Unexpected launcher preview notice visibility.');
                 if (protonNotice.bar.get_visible() !== Boolean(preview.protonError || preview.proton.updateAvailable))
                     throw new Error('Unexpected Proton preview notice visibility.');
                 if (umuNotice.bar.get_visible() !== Boolean(preview.umuError || preview.umu.updateAvailable))
                     throw new Error('Unexpected UMU preview notice visibility.');
-                if (driverUpdateButton.get_sensitive() || protonUpdateButton.get_sensitive() || umuUpdateButton.get_sensitive())
+                if (launcherUpdateButton.get_sensitive() || driverUpdateButton.get_sensitive() || protonUpdateButton.get_sensitive() || umuUpdateButton.get_sensitive())
                     throw new Error('Preview update actions must be disabled.');
+                if (variantGroups.some(group => group.button.get_sensitive()) || curseforgeLaunchButton.get_sensitive() ||
+                    controls.some(control => control.get_sensitive()))
+                    throw new Error('Preview installation, launch and maintenance controls must be disabled.');
                 if (!preview.driver?.plan && driverUpdateButton.get_visible())
                     throw new Error('Advisory-only previews must not show a driver update action.');
                 if (app.lookup_action('uninstall').get_enabled())
@@ -761,7 +998,8 @@ if (args[0] === '--launch') {
     let failed = false;
     await Promise.resolve().then(async () => {
         const backend = new Launcher(report, confirmPackages);
-        await backend.execute(backend.executable(args[1]));
+        const {argv, options} = await backend.prepareKind(args[1]);
+        await backend.run(argv, options);
         backend.shortcuts();
     }).catch(error => {
         failed = true;

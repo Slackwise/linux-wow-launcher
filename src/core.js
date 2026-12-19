@@ -2,6 +2,8 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import {detectDistro} from './distros/index.js';
 import {authorization} from './system.js';
+import {CurseForge} from './curseforge.js';
+import {SelfUpdate} from './self-update.js';
 
 export const APP_ID = 'io.github.Slackwise.LinuxWoWLauncher';
 export const ROOT = GLib.build_filenamev([GLib.get_user_data_dir(), 'linux-wow-launcher']);
@@ -9,6 +11,39 @@ const CONFIG = GLib.build_filenamev([GLib.get_user_config_dir(), 'linux-wow-laun
 const path = (...parts) => GLib.build_filenamev(parts);
 export const exists = filename => GLib.file_test(filename, GLib.FileTest.EXISTS);
 const directory = filename => GLib.file_test(filename, GLib.FileTest.IS_DIR);
+const editionFolder = name => /^_[a-z0-9][a-z0-9_]*_$/i.test(name);
+
+function editionKind(folder) {
+    if (!editionFolder(folder))
+        return null;
+    const name = folder.slice(1, -1).toLowerCase();
+    return name === 'retail' ? 'wow' : name === 'forever' ? 'forever' : `wow-${name}`;
+}
+
+export function wowEditionLabel(kind) {
+    const labels = {wow: 'World of Warcraft', forever: 'World of Warcraft Forever',
+        'wow-classic': 'WoW Classic', 'wow-classic_era': 'WoW Classic Era',
+        'wow-classic_anniversary': 'WoW Classic Anniversary',
+        'wow-ptr': 'WoW PTR', 'wow-beta': 'WoW Beta'};
+    return labels[kind] ?? `WoW ${kind.slice(4).replace(/_/g, ' ')}`;
+}
+
+export function wowEditionGroup(kind) {
+    if (kind === 'wow' || /^wow-retail(?:_|$)/.test(kind))
+        return 'retail';
+    if (kind === 'forever' || /^wow-forever(?:_|$)/.test(kind))
+        return 'forever';
+    if (/^wow-(?:classic|anniversary)(?:_|$)/.test(kind))
+        return 'classic';
+    return 'other';
+}
+
+export function isWowTestClient(kind, executable) {
+    return kind.replace(/^wow-/, '').split('_').some(part => /^(?:ptr|beta)\d*$/i.test(part)) ||
+        /^(?:wow|wowclassic)[tb]\.exe$/i.test(GLib.path_get_basename(executable));
+}
+
+const isWowKind = kind => kind === 'wow' || kind === 'forever' || /^wow-[a-z0-9][a-z0-9_]*$/.test(kind);
 
 export function readJson(filename, fallback = {}) {
     if (!exists(filename))
@@ -117,6 +152,8 @@ export class Launcher {
         this.proton = readJson(path(ROOT, 'proton.json'));
         this.prefix = path(ROOT, 'prefix');
         this.bin = path(GLib.get_home_dir(), '.local', 'bin', 'linux-wow-launcher');
+        this.curseforge = new CurseForge(this, ROOT);
+        this.selfUpdate = new SelfUpdate(this, ROOT, installLauncherDesktop);
         GLib.mkdir_with_parents(ROOT, 0o700);
     }
 
@@ -350,15 +387,45 @@ export class Launcher {
     }
 
     clientExe(kind) {
+        if (!isWowKind(kind))
+            throw new Error(`Unknown WoW edition: ${kind}`);
         if (this.settings[kind] && exists(this.settings[kind]))
             return this.settings[kind];
-        const edition = kind === 'wow' ? '_retail_' : '_forever_';
-        const folder = path(this.prefix, 'drive_c', 'Program Files (x86)', 'World of Warcraft', edition);
+        const edition = kind === 'wow' ? '_retail_' : kind === 'forever' ? '_forever_' : `_${kind.slice(4)}_`;
+        const root = path(this.prefix, 'drive_c', 'Program Files (x86)', 'World of Warcraft');
+        const actual = this.children(root).find(name => name.toLowerCase() === edition) ?? edition;
+        const folder = path(root, actual);
         return this.findWowExe(folder);
     }
 
+    wowVariants() {
+        const root = path(this.prefix, 'drive_c', 'Program Files (x86)', 'World of Warcraft');
+        const kinds = new Set([
+            ...Object.keys(this.settings).filter(kind => isWowKind(kind) && kind.startsWith('wow-')),
+            ...this.children(root).map(editionKind).filter(kind => kind?.startsWith('wow-')),
+        ]);
+        return [...kinds].sort().filter(kind => this.clientExe(kind))
+            .map(kind => ({kind, label: wowEditionLabel(kind), executable: this.clientExe(kind)}));
+    }
+
+    setShowTestClients(show) {
+        const previous = this.settings.showTestClients;
+        this.settings.showTestClients = show;
+        try {
+            writeJson(CONFIG, this.settings);
+            this.shortcuts();
+        } catch (error) {
+            if (previous === undefined)
+                delete this.settings.showTestClients;
+            else
+                this.settings.showTestClients = previous;
+            writeJson(CONFIG, this.settings);
+            throw error;
+        }
+    }
+
     findWowExe(folder) {
-        const name = this.children(folder).find(entry => /^(wow|wowclassic|wow-64)\.exe$/i.test(entry));
+        const name = this.children(folder).find(entry => /^(wow|wowclassic|wow-64|wowt|wowb|wowclassict|wowclassicb)\.exe$/i.test(entry));
         return name ? path(folder, name) : null;
     }
 
@@ -380,6 +447,12 @@ export class Launcher {
     async execute(executable, args = []) {
         const {argv, options} = await this.prepareLaunch(executable, args);
         return this.run(argv, options);
+    }
+
+    async prepareKind(kind) {
+        if (kind.startsWith('curseforge-'))
+            return this.curseforge.prepareLaunch(kind.slice('curseforge-'.length));
+        return this.prepareLaunch(this.executable(kind));
     }
 
     async installBattleNet(reinstall = false) {
@@ -450,10 +523,11 @@ export class Launcher {
     describeWowInstall(root, label = 'Selected folder', rootKind = 'wow') {
         if (!['wow', 'forever'].includes(rootKind))
             throw new Error('Unknown WoW edition.');
-        if (/^_(retail|forever)_$/i.test(GLib.path_get_basename(root)))
+        if (editionFolder(GLib.path_get_basename(root)))
             root = GLib.path_get_dirname(root);
         const clients = {};
-        for (const [kind, edition] of [['wow', '_retail_'], ['forever', '_forever_']]) {
+        for (const edition of this.children(root).filter(editionFolder)) {
+            const kind = editionKind(edition);
             const executable = this.findWowExe(path(root, edition));
             if (executable)
                 clients[kind] = executable;
@@ -464,7 +538,7 @@ export class Launcher {
                 clients[rootKind] = executable;
         }
         if (!Object.keys(clients).length)
-            throw new Error(`No WoW client found in ${root}. Select the install root containing _retail_, _forever_, or a WoW executable.`);
+            throw new Error(`No WoW client found in ${root}. Select the install root containing edition folders or a WoW executable.`);
         return {root, label, clients};
     }
 
@@ -512,7 +586,7 @@ export class Launcher {
         const inspect = (root, label) => {
             if (!directory(root))
                 return;
-            if (this.findWowExe(root) || this.findWowExe(path(root, '_retail_')) || this.findWowExe(path(root, '_forever_')))
+            if (this.findWowExe(root) || this.children(root).some(name => editionFolder(name) && this.findWowExe(path(root, name))))
                 candidates.push(this.describeWowInstall(root, label));
         };
         const inspectPrefix = (prefix, label) => {
@@ -543,11 +617,11 @@ export class Launcher {
                 inspect(path(base, child), label);
             }
         }
-        for (const kind of ['wow', 'forever']) {
+        for (const kind of ['wow', 'forever', ...this.wowVariants().map(variant => variant.kind)]) {
             const executable = this.clientExe(kind);
             if (executable) {
                 const folder = await this.realPath(GLib.path_get_dirname(executable));
-                inspect(/^_(retail|forever)_$/i.test(GLib.path_get_basename(folder)) ? GLib.path_get_dirname(folder) : folder, 'Current selection');
+                inspect(editionFolder(GLib.path_get_basename(folder)) ? GLib.path_get_dirname(folder) : folder, 'Current selection');
             }
         }
         const unique = new Map();
@@ -571,7 +645,8 @@ export class Launcher {
         const games = path(ROOT, 'games');
         if (GLib.file_test(games, GLib.FileTest.IS_SYMLINK))
             throw new Error('The managed games directory must not be a symlink.');
-        const destination = path(games, install.clients.wow ? 'World of Warcraft' : 'World of Warcraft Forever');
+        const destination = path(games, install.clients.forever && Object.keys(install.clients).length === 1 ?
+            'World of Warcraft Forever' : 'World of Warcraft');
         if (exists(destination) || GLib.file_test(destination, GLib.FileTest.IS_SYMLINK))
             throw new Error(`Destination already exists; installs are never merged or overwritten: ${destination}`);
         if (destination.startsWith(`${source}/`) || source.startsWith(`${games}/`))
@@ -628,7 +703,7 @@ export class Launcher {
         if (!executable)
             throw new Error('Select or install this WoW client first.');
         const clientFolder = await this.realPath(GLib.path_get_dirname(executable));
-        const folder = /^_(retail|forever)_$/i.test(GLib.path_get_basename(clientFolder)) ?
+        const folder = editionFolder(GLib.path_get_basename(clientFolder)) ?
             GLib.path_get_dirname(clientFolder) : clientFolder;
         const root = await this.validateWowRoot(folder);
         this.describeWowInstall(root);
@@ -640,7 +715,7 @@ export class Launcher {
         if (confirmedRoot !== root)
             throw new Error('The selected install changed. Confirm its location again before deleting.');
         await this.run(['rm', '-rf', '--', root]);
-        for (const selected of ['wow', 'forever']) {
+        for (const selected of Object.keys(this.settings).filter(isWowKind)) {
             const selectedExe = this.settings[selected];
             if (selectedExe && !exists(selectedExe))
                 delete this.settings[selected];
@@ -823,9 +898,20 @@ export class Launcher {
         this.setClients({[kind]: executable});
     }
 
+    setCurseforgeWindows(executable) {
+        const file = Gio.File.new_for_path(executable);
+        const prefix = Gio.File.new_for_path(this.prefix);
+        if (!GLib.path_is_absolute(executable) || !file.has_prefix(prefix) ||
+            !/^curseforge\.exe$/i.test(GLib.path_get_basename(executable)) || !exists(executable) || directory(executable))
+            throw new Error('Select CurseForge.exe inside the launcher Wine prefix.');
+        this.settings.curseforgeWindows = executable;
+        writeJson(CONFIG, this.settings);
+        this.shortcuts();
+    }
+
     setClients(clients) {
         for (const [kind, executable] of Object.entries(clients)) {
-            if (!['wow', 'forever'].includes(kind) || !GLib.path_is_absolute(executable) ||
+            if (!isWowKind(kind) || !GLib.path_is_absolute(executable) ||
                 !/\.exe$/i.test(executable) || !exists(executable) || directory(executable))
                 throw new Error('Select an existing Windows .exe using an absolute path.');
         }
@@ -850,7 +936,12 @@ export class Launcher {
         case 'archon': return this.archonExe();
         case 'wow':
         case 'forever': return this.clientExe(kind);
-        default: throw new Error(`Unknown application: ${kind}`);
+        default:
+            if (kind.startsWith('curseforge-'))
+                return this.curseforge.executable(kind.slice('curseforge-'.length));
+            if (isWowKind(kind))
+                return this.clientExe(kind);
+            throw new Error(`Unknown application: ${kind}`);
         }
     }
 
@@ -871,7 +962,7 @@ export class Launcher {
         const config = path(GLib.get_user_config_dir(), 'linux-wow-launcher');
         const dataTargets = [];
         if (removeData) {
-            dataTargets.push(...['proton', 'umu', 'prefix', 'games', 'backups', 'proton.json', 'archon.json']
+            dataTargets.push(...['proton', 'umu', 'prefix', 'games', 'backups', 'curseforge', 'proton.json', 'archon.json']
                 .map(name => path(ROOT, name)));
             dataTargets.push(...this.children(ROOT)
                 .filter(name => /^\.umu-(?:staging|backup)-[0-9a-f-]{36}$/.test(name))
@@ -882,7 +973,10 @@ export class Launcher {
             dataTargets.push(...['steamrt2', 'steamrt3', 'steamrt4', 'steamrt4-arm64']
                 .map(name => path(this.umuRuntimeRoot(), name)));
         const appTargets = [
-            ...['', '.battlenet', '.wow', '.forever', '.archon'].map(suffix => path(applications, `${APP_ID}${suffix}.desktop`)),
+            ...['', '.battlenet', '.wow', '.forever', '.archon', '.curseforge-native', '.curseforge-appimage', '.curseforge-windows']
+                .map(suffix => path(applications, `${APP_ID}${suffix}.desktop`)),
+            ...this.children(applications).filter(name => name.startsWith(`${APP_ID}.wow-`) && /^[-a-z0-9_.]+\.desktop$/i.test(name))
+                .map(name => path(applications, name)),
             path(data, 'icons', 'hicolor', 'scalable', 'apps', `${APP_ID}.svg`),
             this.bin,
             path(ROOT, 'app'),
@@ -931,6 +1025,21 @@ export class Launcher {
         const applications = path(GLib.get_user_data_dir(), 'applications');
         GLib.mkdir_with_parents(applications, 0o755);
         const labels = {battlenet: 'Battle.net', wow: 'World of Warcraft', forever: 'World of Warcraft Forever', archon: 'Archon'};
+        for (const mode of this.curseforge.modes())
+            labels[`curseforge-${mode.id}`] = `CurseForge (${mode.label})`;
+        const showTestClients = readJson(CONFIG).showTestClients === true;
+        for (const variant of this.wowVariants()) {
+            if (showTestClients || !isWowTestClient(variant.kind, variant.executable))
+                labels[variant.kind] = variant.label;
+        }
+        for (const name of this.children(applications)) {
+            const prefix = `${APP_ID}.wow-`;
+            if (name.startsWith(prefix) && name.endsWith('.desktop')) {
+                const kind = name.slice(APP_ID.length + 1, -'.desktop'.length);
+                if (isWowKind(kind) && !labels[kind])
+                    Gio.File.new_for_path(path(applications, name)).delete(null);
+            }
+        }
         for (const [kind, label] of Object.entries(labels)) {
             if (!this.executable(kind)) {
                 const filename = path(applications, `${APP_ID}.${kind}.desktop`);

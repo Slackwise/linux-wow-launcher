@@ -4,11 +4,12 @@ source_dir=$(cd "$(dirname "$0")/.." && pwd)
 temporary=$(mktemp -d -t linux-wow-launcher-installer-tests-XXXXXX)
 trap 'rm -rf -- "$temporary"' EXIT
 real_curl=$(command -v curl)
+completion=$(printf "Installation complete.\n  Open 'Linux WoW Launcher' from the application menu to continue.")
 
 for manager in apt-get pacman; do
     fixture="$temporary/$manager"
     mkdir -p "$fixture/bin" "$fixture/home"
-    for program in id tar xz sha256sum mktemp mkdir realpath install rm; do
+    for program in id tar gzip xz sha256sum mktemp mkdir realpath install rm; do
         ln -s "$(command -v "$program")" "$fixture/bin/$program"
     done
     cat > "$fixture/gjs" <<'STUB'
@@ -37,7 +38,12 @@ STUB
             TEST_GJS="$fixture/gjs" TEST_CURL="$real_curl" \
             /bin/bash "$source_dir/install.sh" --from-source="$source_dir"
     }
-    run_installer >/dev/null
+    output=$(run_installer)
+    [[ $output == *'[1/4] Checking system dependencies'* ]]
+    [[ $output == *'Installing only missing dependencies:'* ]]
+    [[ $output == *'[2/4] Preparing application source'* && $output == *'Using local source:'* ]]
+    [[ $output == *'[3/4] Installing application files'* && $output == *'[4/4] Creating the application-menu icon'* ]]
+    [[ $output == *"$completion" && $output != *$'\033'* ]]
     if [[ $manager == apt-get ]]; then
         grep -Fx 'update' "$fixture/packages.log"
         grep -Fx 'install -y --no-install-recommends gjs curl gir1.2-gtk-4.0' "$fixture/packages.log"
@@ -56,7 +62,110 @@ STUB
     [[ -f "$fixture/data/linux-wow-launcher/app/data/io.github.Slackwise.LinuxWoWLauncher.svg" ]]
     [[ ! -e "$fixture/data/linux-wow-launcher/proton" ]]
     before=$(wc -l < "$fixture/packages.log")
-    run_installer >/dev/null
+    output=$(run_installer)
+    [[ $output == *'All required dependencies are already available; no packages will be installed.'* ]]
     [[ $(wc -l < "$fixture/packages.log") == "$before" ]]
 done
+
+LWL_RELEASE_VERSION=v1.2.3 bash "$source_dir/scripts/package.sh" "$fixture/release"
+rm "$fixture/bin/curl"
+cat > "$fixture/bin/curl" <<'STUB'
+#!/bin/bash
+set -euo pipefail
+url='' output=''
+while (($#)); do
+    case "$1" in
+        https://*) url=$1 ;;
+        -o) shift; output=$1 ;;
+    esac
+    shift
+done
+case "$url" in
+    */linux-wow-launcher.tar.gz) /bin/cp "$TEST_RELEASE/linux-wow-launcher.tar.gz" "$output" ;;
+    */SHA256SUMS) /bin/cp "$TEST_RELEASE/SHA256SUMS" "$output" ;;
+    *) echo "Unexpected release URL: $url" >&2; exit 1 ;;
+esac
+STUB
+chmod +x "$fixture/bin/curl"
+run_release_installer() {
+    PATH="$fixture/bin" HOME="$fixture/home" \
+        XDG_DATA_HOME="$fixture/data" XDG_CONFIG_HOME="$fixture/config" \
+        TEST_LOG="$fixture/packages.log" TEST_BIN="$fixture/bin" \
+        TEST_GJS="$fixture/gjs" TEST_CURL="$real_curl" TEST_RELEASE="$fixture/release" \
+        /bin/bash "$source_dir/install.sh"
+}
+output=$(run_release_installer)
+[[ $output == *'Downloading the latest GitHub release'* && $output == *'Verifying the release archive.'* ]]
+[[ $output == *'Extracting the verified archive.'* && $output == *"$completion" ]]
+[[ $(<"$fixture/data/linux-wow-launcher/app/VERSION") == v1.2.3 ]]
+mkdir -p "$fixture/data/linux-wow-launcher/games"
+printf 'game' > "$fixture/data/linux-wow-launcher/games/user-data"
+before=$(wc -l < "$fixture/packages.log")
+output=$(run_release_installer)
+[[ $output == *'All required dependencies are already available; no packages will be installed.'* ]]
+[[ $(wc -l < "$fixture/packages.log") == "$before" ]]
+[[ $(<"$fixture/data/linux-wow-launcher/games/user-data") == 'game' ]]
+run_installer >/dev/null
+[[ ! -e "$fixture/data/linux-wow-launcher/app/VERSION" ]]
+printf '%064d  linux-wow-launcher.tar.gz\n' 0 > "$fixture/release/SHA256SUMS"
+if run_release_installer >"$fixture/failed-release.log" 2>&1; then
+    echo "Installer accepted an invalid release checksum." >&2
+    exit 1
+fi
+grep -q 'Verifying the release archive.' "$fixture/failed-release.log"
+if grep -q 'Installation complete.' "$fixture/failed-release.log"; then
+    echo "Installer reported success after a checksum failure." >&2
+    exit 1
+fi
+
+if command -v script >/dev/null; then
+    script_tool=$(command -v script)
+    run_installer_tty() {
+        # Variables are expanded by the shell inside the pseudo-terminal.
+        # shellcheck disable=SC2016
+        PATH="$fixture/bin" HOME="$fixture/home" \
+            XDG_DATA_HOME="$fixture/data" XDG_CONFIG_HOME="$fixture/config" \
+            TEST_LOG="$fixture/packages.log" TEST_BIN="$fixture/bin" \
+            TEST_GJS="$fixture/gjs" TEST_CURL="$real_curl" TEST_SOURCE="$source_dir" \
+            "$script_tool" -q -e -c 'exec /bin/bash "$TEST_SOURCE/install.sh" --from-source="$TEST_SOURCE"' /dev/null
+    }
+    output=$(TERM=xterm NO_COLOR='' run_installer_tty)
+    [[ $output == *$'\033[1;36m'* && $output == *$'\033[1;32m'* ]]
+    output=$(TERM=xterm NO_COLOR=1 run_installer_tty)
+    [[ $output != *$'\033'* ]]
+    output=$(TERM=dumb NO_COLOR='' run_installer_tty)
+    [[ $output != *$'\033'* ]]
+fi
+
+if command -v gjs >/dev/null && gjs -c 'imports.gi.versions.Gtk="4.0"; imports.gi.Gtk' >/dev/null 2>&1; then
+    fixture="$temporary/real-install"
+    mkdir -p "$fixture/bin" "$fixture/home"
+    for program in id tar xz sha256sum mktemp mkdir realpath install rm curl gjs; do
+        ln -s "$(command -v "$program")" "$fixture/bin/$program"
+    done
+    run_real_installer() {
+        PATH="$fixture/bin" HOME="$fixture/home" GIO_USE_VFS=local \
+            XDG_DATA_HOME="$fixture/data" XDG_CONFIG_HOME="$fixture/config" \
+            /bin/bash "$source_dir/install.sh" --from-source="$source_dir"
+    }
+    run_real_installer >/dev/null
+    root="$fixture/data/linux-wow-launcher"
+    desktop="$fixture/data/applications/io.github.Slackwise.LinuxWoWLauncher.desktop"
+    icon="$fixture/data/icons/hicolor/scalable/apps/io.github.Slackwise.LinuxWoWLauncher.svg"
+    mkdir -p "$root/prefix" "$root/games" "$root/backups" "$fixture/config/linux-wow-launcher"
+    printf 'game' > "$root/games/user-data"
+    printf 'prefix' > "$root/prefix/user-data"
+    printf 'backup' > "$root/backups/user-data"
+    printf 'settings' > "$fixture/config/linux-wow-launcher/settings.json"
+    before=$(sha256sum "$root/app/src/main.js" "$fixture/home/.local/bin/linux-wow-launcher" "$desktop" "$icon" \
+        "$root/games/user-data" "$root/prefix/user-data" "$root/backups/user-data" "$fixture/config/linux-wow-launcher/settings.json")
+    output=$(run_real_installer)
+    after=$(sha256sum "$root/app/src/main.js" "$fixture/home/.local/bin/linux-wow-launcher" "$desktop" "$icon" \
+        "$root/games/user-data" "$root/prefix/user-data" "$root/backups/user-data" "$fixture/config/linux-wow-launcher/settings.json")
+    [[ $output == *'All required dependencies are already available; no packages will be installed.'* ]]
+    [[ $before == "$after" ]]
+    if command -v desktop-file-validate >/dev/null; then
+        desktop-file-validate "$desktop"
+    fi
+fi
 echo "Installer dependency tests passed."

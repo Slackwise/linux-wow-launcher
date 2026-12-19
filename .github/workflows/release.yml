@@ -28,6 +28,8 @@ jobs:
           xvfb-run -a dbus-run-session -- gjs -m src/main.js --smoke-test
           xvfb-run -a dbus-run-session -- gjs -m tests/notifications.test.js
       - name: Package source (no compilation)
+        env:
+          LWL_RELEASE_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
         run: bash scripts/package.sh
       - uses: actions/upload-artifact@v4
         with:

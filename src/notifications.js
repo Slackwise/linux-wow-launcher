@@ -8,23 +8,27 @@ export function notificationPreview(scenario) {
     };
     const driver = {hardware: false, message: 'PREVIEW: No NVIDIA update.', plan: null};
     const umu = {source: 'local', installedVersion: 'preview-new', latestVersion: 'preview-new', updateAvailable: false};
+    const launcher = {installedVersion: 'preview-new', latestVersion: 'preview-new', updateAvailable: false};
+    if (scenario === 'launcher')
+        return {launcher: {...launcher, installedVersion: 'preview-old', updateAvailable: true},
+            proton: {...proton, updateAvailable: false}, driver, umu};
     if (scenario === 'umu')
-        return {proton: {...proton, updateAvailable: false}, driver,
+        return {launcher, proton: {...proton, updateAvailable: false}, driver,
             umu: {...umu, installedVersion: 'preview-old', updateAvailable: true, release: {tag_name: 'preview-new'}}};
     if (scenario === 'proton')
-        return {proton, driver, umu};
+        return {launcher, proton, driver, umu};
     if (scenario === 'up-to-date')
-        return {proton: {...proton, installedVersion: 'preview-new', updateAvailable: false}, driver, umu};
+        return {launcher, proton: {...proton, installedVersion: 'preview-new', updateAvailable: false}, driver, umu};
     if (scenario === 'errors')
-        return {protonError: 'Simulated offline release check.', umuError: 'Simulated UMU release check failure.',
+        return {launcherError: 'Simulated launcher release check failure.', protonError: 'Simulated offline release check.', umuError: 'Simulated UMU release check failure.',
             driverError: 'Simulated package metadata failure.'};
     const distro = distroById(scenario);
     if (!distro)
         throw new Error('Unknown notification preview scenario.');
-    return {proton, driver: distro.previewDriverUpdate(), umu};
+    return {launcher, proton, driver: distro.previewDriverUpdate(), umu};
 }
 
-export function publishUpdateNotifications(app, proton, driver, notified, preview = false, umu = null) {
+export function publishUpdateNotifications(app, proton, driver, notified, preview = false, umu = null, launcher = null) {
     const prefix = preview ? 'PREVIEW: ' : '';
     const publish = (id, signature, title, body, action) => {
         if (notified.get(id) === signature)
@@ -42,6 +46,13 @@ export function publishUpdateNotifications(app, proton, driver, notified, previe
             notified.delete(id);
         }
     };
+    if (launcher) {
+        if (launcher.updateAvailable)
+            publish('launcher-update', launcher.latestVersion, 'Linux WoW Launcher update available',
+                `${launcher.latestVersion} is available. Open Linux WoW Launcher for details.`, 'app.show-launcher-updates');
+        else
+            withdraw('launcher-update');
+    }
     if (proton) {
         if (proton.updateAvailable) {
             publish('proton-update', proton.latestVersion, 'Proton-CachyOS update available',

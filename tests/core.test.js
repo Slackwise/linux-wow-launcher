@@ -4,8 +4,10 @@ import GLib from 'gi://GLib';
 const temporary = GLib.dir_make_tmp('linux-wow-launcher-tests-XXXXXX');
 GLib.setenv('XDG_DATA_HOME', `${temporary}/data`, true);
 GLib.setenv('XDG_CONFIG_HOME', `${temporary}/config`, true);
-const {Launcher, ROOT, APP_ID, exists, selectAsset, desktopQuote, readJson, writeJson} = await import('../src/core.js');
+const {Launcher, ROOT, APP_ID, exists, selectAsset, desktopQuote, readJson, writeJson,
+    isWowTestClient, wowEditionGroup} = await import('../src/core.js');
 const {distroById} = await import('../src/distros/index.js');
+const {CurseForge} = await import('../src/curseforge.js');
 
 function assert(condition, message) {
     if (!condition)
@@ -137,6 +139,94 @@ await Promise.resolve().then(async () => {
     assert(exists(launched), 'Desktop Exec must handle spaces, percent and dollar characters');
     const [, launchedBytes] = GLib.file_get_contents(launched);
     assert(new TextDecoder().decode(launchedBytes) === '--launch', 'Desktop must invoke the direct launch mode');
+    const managedRoot = `${backend.prefix}/drive_c/Program Files (x86)/World of Warcraft`;
+    for (const [folder, executable] of [['_Classic_Era_', 'WowClassic.exe'], ['_classic_anniversary_', 'WowClassic.exe'],
+        ['_retail_ptr_', 'WowT.exe'], ['_classic_beta_', 'WowClassicB.exe'], ['_future_', 'Wow.exe']])
+        file(`${managedRoot}/${folder}/${executable}`);
+    const variants = backend.wowVariants();
+    for (const kind of ['wow-classic_era', 'wow-classic_anniversary', 'wow-retail_ptr', 'wow-classic_beta', 'wow-future'])
+        assert(variants.some(variant => variant.kind === kind), `Must detect ${kind}`);
+    assert(wowEditionGroup('wow') === 'retail' && wowEditionGroup('forever') === 'forever' &&
+        wowEditionGroup('wow-classic_era') === 'classic' && wowEditionGroup('wow-classic_anniversary') === 'classic' &&
+        wowEditionGroup('wow-future') === 'other', 'Production editions must be grouped by product family');
+    assert(isWowTestClient('wow-classic_era_ptr2', '/game/WowClassic.exe') &&
+        isWowTestClient('wow-retail_beta', '/game/Wow.exe') &&
+        isWowTestClient('wow-future', '/game/WowT.exe') &&
+        !isWowTestClient('wow-classic_era', '/game/WowClassic.exe'), 'Test clients must be distinguished from production');
+    assert(backend.clientExe('wow-classic_era').includes('_Classic_Era_'), 'Edition lookup must preserve directory case');
+    const ptrShortcut = `${temporary}/data/applications/${APP_ID}.wow-retail_ptr.desktop`;
+    file(ptrShortcut, 'old shortcut');
+    backend.shortcuts();
+    assert(exists(`${temporary}/data/applications/${APP_ID}.wow-classic_era.desktop`), 'Detected editions need shortcuts');
+    assert(!exists(ptrShortcut), 'Previously created PTR shortcuts must be removed when hidden by default');
+    const staleLauncher = new Launcher();
+    backend.setShowTestClients(true);
+    staleLauncher.shortcuts();
+    assert(exists(ptrShortcut) && new Launcher().settings.showTestClients === true,
+        'Showing test clients must persist and remain visible when an older launcher process refreshes shortcuts');
+    backend.setShowTestClients(false);
+    assert(!exists(ptrShortcut) && new Launcher().settings.showTestClients === false &&
+        backend.clientExe('wow-retail_ptr'), 'Hiding test clients must remove shortcuts without losing the installation');
+
+    const cf = new Launcher();
+    cf.distro = () => distroById('arch');
+    assert(cf.curseforge.modes().map(mode => mode.id).join() === 'appimage,windows',
+        'Non-Ubuntu distros must not offer the Ubuntu package');
+    let downloadUrl;
+    cf.download = async (url, filename) => {
+        downloadUrl = url;
+        file(filename, new Uint8Array([0x7f, 0x45, 0x4c, 0x46, 0, 0, 0, 0, 0x41, 0x49, 2, 0]));
+    };
+    await cf.curseforge.install('appimage');
+    assert(downloadUrl.endsWith('/curseforge-latest-linux.AppImage'), 'AppImage must use the official endpoint');
+    const cfLaunch = await cf.prepareKind('curseforge-appimage');
+    assert(cfLaunch.argv[0].endsWith('CurseForge.AppImage') &&
+        cfLaunch.options.env.APPIMAGE_EXTRACT_AND_RUN === '1', 'AppImage must launch natively without FUSE');
+    assert(exists(`${temporary}/data/applications/${APP_ID}.curseforge-appimage.desktop`), 'AppImage needs a shortcut');
+    cf.download = () => { throw new Error('Already installed must not download'); };
+    await cf.curseforge.install('appimage');
+    const invalid = new CurseForge(cf, `${temporary}/invalid-cf`);
+    cf.download = async (_url, filename) => file(filename, 'not an AppImage');
+    await rejects(() => invalid.install('appimage'), 'unexpected format');
+    assert(!invalid.executable('appimage'), 'Invalid downloads must not be published');
+    const missingWindows = new Launcher();
+    missingWindows.prefix = `${temporary}/empty-prefix`;
+    delete missingWindows.settings.curseforgeWindows;
+    missingWindows.distro = () => distroById('arch');
+    let windowsUrl;
+    let windowsInstallerRan = false;
+    missingWindows.download = async (url, filename) => {
+        windowsUrl = url;
+        file(filename, 'MZ fixture');
+    };
+    missingWindows.execute = async () => { windowsInstallerRan = true; };
+    await rejects(() => missingWindows.curseforge.install('windows'), 'Use Locate Windows app');
+    assert(windowsInstallerRan && windowsUrl.endsWith('/curseforge-latest-win64.exe'),
+        'The vendor Windows installer must run through Proton, without pretending missing installations succeeded');
+    const windows = `${cf.prefix}/drive_c/users/steamuser/AppData/Local/Programs/CurseForge/CurseForge.exe`;
+    file(windows, 'fixture');
+    cf.prepareLaunch = async executable => ({argv: ['umu', executable], options: {}});
+    assert((await cf.prepareKind('curseforge-windows')).argv[1] === windows, 'Windows CurseForge must use Proton');
+    const custom = `${cf.prefix}/drive_c/custom/CurseForge.exe`;
+    file(custom);
+    cf.setCurseforgeWindows(custom);
+    assert(new Launcher().curseforge.executable('windows') === custom, 'Manual Windows selection must persist');
+    throws(() => cf.setCurseforgeWindows(wow), 'inside the launcher Wine prefix');
+    const ubuntu = distroById('ubuntu');
+    const calls = [];
+    const packageLauncher = {
+        findProgram: name => `/usr/bin/${name}`,
+        report: () => {},
+        run: async argv => {
+            calls.push(argv);
+            return argv.at(-1) === 'Package' ? 'curseforge\n' : argv.at(-1) === 'Architecture' ? 'amd64\n' : '';
+        },
+    };
+    await ubuntu.installCurseforge(packageLauncher, ['/usr/bin/pkexec'], '/tmp/fixture.deb');
+    assert(calls.at(-1).join(' ') === '/usr/bin/pkexec /usr/bin/apt-get install -y --no-install-recommends /tmp/fixture.deb',
+        'Only the validated package installation should use authorization');
+    packageLauncher.run = async () => 'wrong-package';
+    await rejects(() => ubuntu.installCurseforge(packageLauncher, ['/usr/bin/pkexec'], '/tmp/fixture.deb'), 'not the expected');
     throws(() => backend.setClient('wow', '/missing.exe'), 'existing Windows');
     const badLink = `${backend.prefix}/drive_c/Program Files (x86)/World of Warcraft/_forever_`;
     Gio.File.new_for_path(badLink).delete(null);

@@ -4,7 +4,8 @@ import {DriverUpdates} from '../src/drivers.js';
 import {parseAptPolicy} from '../src/distros/ubuntu.js';
 import {parseArchUpdates} from '../src/distros/arch.js';
 import {fedora, parseRpmPackages} from '../src/distros/fedora.js';
-import {latestScheduledDate, UpdateSchedule} from '../src/update-schedule.js';
+import {latestScheduledDate, runUpdateChecks, UpdateSchedule} from '../src/update-schedule.js';
+import {SelfUpdate} from '../src/self-update.js';
 
 function assert(condition, message) {
     if (!condition)
@@ -39,6 +40,16 @@ try {
         print(umu.message ?? `UMU: installed=${umu.installedVersion ?? 'unknown'}, latest=${umu.latestVersion}, update=${umu.updateAvailable}`);
         print(driver.message);
     } else {
+        const order = [];
+        await runUpdateChecks(async () => { order.push('launcher-start'); await Promise.resolve(); order.push('launcher-end'); },
+            [async () => { order.push('proton'); }, async () => { order.push('driver'); }]);
+        assert(order.join(',') === 'launcher-start,launcher-end,proton,driver',
+            'Launcher check must finish before the other checks begin');
+        const afterFailure = [];
+        await runUpdateChecks(
+            () => Promise.reject(new Error('offline')).catch(() => { afterFailure.push('launcher-failed'); }),
+            [async () => { afterFailure.push('proton'); }]);
+        assert(afterFailure.join(',') === 'launcher-failed,proton', 'A failed launcher check must not block other checks');
         const date = value => GLib.DateTime.new_from_iso8601(value, null);
         assert(latestScheduledDate(date('2026-03-08T15:59:00Z')) === '2026-03-07',
             'Before 9 a.m. PDT the previous scheduled day is due');
@@ -57,6 +68,54 @@ try {
         assert(!schedule.claim(date('2026-12-21T17:00:00Z')), 'An early catch-up must not repeat at 9 a.m. on the same day');
         assert(schedule.claim(date('2026-12-22T16:00:00Z'), true), 'Manual checks can bypass the daily limit');
         assert(!schedule.claim(date('2026-12-22T17:00:00Z')), 'A manual morning check must prevent an automatic duplicate');
+        const selfBackend = new Launcher();
+        const root = `${temporary}/self`;
+        const app = `${root}/app`;
+        const bin = `${temporary}/bin/linux-wow-launcher`;
+        selfBackend.bin = bin;
+        GLib.mkdir_with_parents(`${app}/src`, 0o700);
+        GLib.mkdir_with_parents(`${temporary}/bin`, 0o700);
+        GLib.file_set_contents(`${app}/src/main.js`, 'old app');
+        GLib.file_set_contents(`${app}/VERSION`, 'v1\n');
+        GLib.file_set_contents(bin, 'old wrapper');
+        GLib.file_set_contents(`${root}/game-data`, 'keep');
+        const repository = Gio.File.new_for_uri(import.meta.url).get_parent().get_parent().get_path();
+        const releaseDir = `${temporary}/release`;
+        await selfBackend.run(['bash', `${repository}/scripts/package.sh`, releaseDir], {env: {LWL_RELEASE_VERSION: 'v2'}});
+        const archive = `${releaseDir}/linux-wow-launcher.tar.gz`;
+        const digest = (await selfBackend.run(['sha256sum', archive])).split(/\s/)[0];
+        const appRelease = {tag_name: 'v2', assets: [{
+            name: 'linux-wow-launcher.tar.gz',
+            browser_download_url: 'https://github.com/Slackwise/linux-wow-launcher/releases/download/v2/linux-wow-launcher.tar.gz',
+            digest: `sha256:${digest}`,
+        }]};
+        selfBackend.release = async () => appRelease;
+        selfBackend.download = async (_url, destination) => {
+            Gio.File.new_for_path(archive).copy(Gio.File.new_for_path(destination), Gio.FileCopyFlags.NONE, null, null);
+        };
+        let desktopUpdated = false;
+        const self = new SelfUpdate(selfBackend, root, () => { desktopUpdated = true; });
+        assert((await self.check()).updateAvailable, 'A different launcher release must be offered');
+        const wrongDigest = {...appRelease, assets: [{...appRelease.assets[0], digest: `sha256:${'0'.repeat(64)}`}]};
+        await rejects(() => self.install(wrongDigest), 'Checksum mismatch');
+        assert(self.installedVersion() === 'v1', 'A failed download must preserve the installed version');
+        const wrongVersion = {...appRelease, tag_name: 'v3'};
+        await rejects(() => self.install(wrongVersion), 'does not match');
+        assert(self.installedVersion() === 'v1', 'An archive with a mismatched version must not install');
+        const failing = new SelfUpdate(selfBackend, root, () => { throw new Error('desktop failure'); });
+        await rejects(() => failing.install(appRelease), 'desktop failure');
+        assert(self.installedVersion() === 'v1' &&
+            new TextDecoder().decode(GLib.file_get_contents(`${app}/src/main.js`)[1]) === 'old app' &&
+            new TextDecoder().decode(GLib.file_get_contents(bin)[1]) === 'old wrapper',
+        'Publication failures must restore the prior application and wrapper');
+        await self.install(appRelease);
+        assert(desktopUpdated && self.installedVersion() === 'v2' && GLib.file_test(bin, GLib.FileTest.IS_EXECUTABLE) &&
+            GLib.file_test(`${root}/game-data`, GLib.FileTest.EXISTS), 'Update must preserve user data and install the new version');
+        assert(!(await self.check()).updateAvailable, 'Installed release must not be offered again');
+        GLib.unlink(`${app}/VERSION`);
+        assert((await self.check()).installedVersion === null && (await self.check()).updateAvailable,
+            'Older unversioned installations must be offered an update');
+        await rejects(() => self.install({...appRelease, assets: []}), 'archive or its published SHA-256');
         const proton = new Launcher();
         const release = {
             tag_name: 'fixture-v2', assets: [{

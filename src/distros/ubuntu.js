@@ -1,3 +1,5 @@
+import GLib from 'gi://GLib';
+
 export function parseAptPolicy(output) {
     const packages = [];
     let current;
@@ -22,6 +24,19 @@ export const ubuntu = {
     matches: os => os.id === 'ubuntu' || os.like.includes('ubuntu'),
     dependencyPackage: kind => kind === 'python' ? 'python3' : '7zip',
     manager: launcher => launcher.findProgram('apt-get'),
+    curseforgeNativeExecutable: () => GLib.file_test('/opt/CurseForge/curseforge', GLib.FileTest.EXISTS) ?
+        '/opt/CurseForge/curseforge' : null,
+
+    async installCurseforge(launcher, authorize, deb) {
+        if (!launcher.findProgram('dpkg-deb') || !this.manager(launcher))
+            throw new Error('Installing CurseForge requires dpkg-deb and APT.');
+        const name = (await launcher.run(['dpkg-deb', '-f', deb, 'Package'])).trim();
+        const arch = (await launcher.run(['dpkg-deb', '-f', deb, 'Architecture'])).trim();
+        if (name !== 'curseforge' || arch !== 'amd64')
+            throw new Error('The downloaded package is not the expected x86_64 CurseForge package.');
+        launcher.report('Requesting authorization to install the CurseForge package and its dependencies...');
+        await launcher.run([...authorize, this.manager(launcher), 'install', '-y', '--no-install-recommends', deb]);
+    },
 
     async installPackages(launcher, authorize, packages) {
         const manager = this.manager(launcher);

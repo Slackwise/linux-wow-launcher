@@ -90,13 +90,18 @@ try {
     const root = Gio.File.new_for_uri(import.meta.url).get_parent().get_parent().get_path();
     await finishProcess(startProcess(['gjs', '-m', `${root}/src/main.js`, '--smoke-test']));
     assert(received.length === 0, 'Normal smoke tests must not send toasts');
-    for (const scenario of ['umu', 'arch', 'ubuntu', 'fedora', 'up-to-date', 'errors']) {
+    for (const scenario of ['launcher', 'umu', 'arch', 'ubuntu', 'fedora', 'up-to-date', 'errors']) {
         received.length = 0;
         await finishProcess(startProcess(['gjs', '-m', `${root}/src/main.js`, '--smoke-test',
             `--test-update-notifications=${scenario}`]));
-        const expected = ['up-to-date', 'errors'].includes(scenario) ? 0 : scenario === 'umu' ? 1 : 2;
+        const expected = ['up-to-date', 'errors'].includes(scenario) ? 0 : ['umu', 'launcher'].includes(scenario) ? 1 : 2;
         assert(received.length === expected, `Expected ${expected} native toasts for ${scenario}, got ${received.length}`);
-        if (scenario === 'umu') {
+        if (scenario === 'launcher') {
+            const note = received.find(item => item.title.includes('Linux WoW Launcher'));
+            assert(note && note.body.includes('PREVIEW'), 'Launcher preview toast must reach the notification service');
+            if (note.action)
+                assert(note.action === 'app.show-launcher-updates', 'Launcher toast must open update details');
+        } else if (scenario === 'umu') {
             const umu = received.find(note => note.title.includes('UMU'));
             assert(umu && umu.body.includes('PREVIEW'), 'UMU preview toast must reach the notification service');
             if (umu.action)

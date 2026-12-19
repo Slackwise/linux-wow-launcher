@@ -46,7 +46,8 @@ await Promise.resolve().then(async () => {
     assert(GLib.get_home_dir() === home && ROOT.startsWith(home), 'Tests must use isolated user directories');
     const backend = new Launcher();
     const steam = `${home}/.local/share/Steam`;
-    const native = install(`${steam}/steamapps/compatdata/123/pfx/drive_c/Program Files (x86)/World of Warcraft`);
+    const native = install(`${steam}/steamapps/compatdata/123/pfx/drive_c/Program Files (x86)/World of Warcraft`,
+        ['_retail_', '_forever_', '_classic_', '_classic_era_', '_retail_ptr_', '_future_']);
     const extraLibrary = `${temporary}/external-library`;
     const extra = install(`${extraLibrary}/steamapps/compatdata/456/pfx/drive_c/Program Files/World of Warcraft`, ['_retail_']);
     file(`${steam}/steamapps/libraryfolders.vdf`, `"libraryfolders" { "1" { "path" "${extraLibrary}" } }`);
@@ -60,6 +61,9 @@ await Promise.resolve().then(async () => {
     for (const root of [native, extra, faugus, umu, flatpak])
         assert(detected.some(candidate => candidate.root === root), `Missing launcher install: ${root}`);
     assert(backend.describeWowInstall(`${native}/_retail_`).root === native, 'Edition selection must include shared Data');
+    const editions = backend.describeWowInstall(`${native}/_classic_era_`);
+    assert(['wow-classic', 'wow-classic_era', 'wow-retail_ptr', 'wow-future'].every(kind => editions.clients[kind]),
+        'Discovery must include installed and future editions without downloading games');
     backend.setClients(backend.describeWowInstall(native).clients);
 
     file(`${native}/_retail_/WTF/Config.wtf`, 'original settings');
@@ -127,6 +131,8 @@ await Promise.resolve().then(async () => {
     assert(text(`${moved.destination}/Data/data.bin`) === 'shared game data', 'Move must include shared game data');
     assert(backend.clientExe('wow') === `${moved.destination}/_retail_/Wow.exe`, 'Move must update client selection');
     assert(new Launcher().clientExe('forever') === `${moved.destination}/_forever_/Wow.exe`, 'Both moved clients must persist');
+    assert(new Launcher().clientExe('wow-classic_era') === `${moved.destination}/_classic_era_/Wow.exe`,
+        'Move must update dynamically discovered editions');
     assert(exists(`${home}/.local/share/applications/${APP_ID}.wow.desktop`), 'Move must refresh direct shortcuts');
     await rejects(() => backend.planWowMove(faugus), 'Destination already exists');
     assert(exists(`${faugus}/Data/data.bin`), 'Destination collision must preserve the source');
@@ -164,6 +170,7 @@ await Promise.resolve().then(async () => {
     await backend.deleteWowFiles('wow', deleteRoot);
     assert(!exists(moved.destination) && exists(backup), 'Deleting games must preserve settings backups');
     assert(!exists(`${home}/.local/share/applications/${APP_ID}.wow.desktop`), 'Deleting games must remove their shortcuts');
+    assert(!exists(`${home}/.local/share/applications/${APP_ID}.wow-classic_era.desktop`), 'Deleting games must remove edition shortcuts');
     assert(readJson(`${backup}/manifest.json`).kind === 'wow', 'Backups must remain restorable after deleting games');
     const rollbackSource = install(`${temporary}/rollback-source`, ['_retail_']);
     const setClients = backend.setClients.bind(backend);
@@ -185,6 +192,8 @@ await Promise.resolve().then(async () => {
     Gio.File.new_for_path(`${ROOT}/prefix/drive_c/external`).make_symbolic_link(external, null);
     file(`${ROOT}/proton/tool`, 'proton');
     file(`${ROOT}/umu/umu-run`, 'umu');
+    file(`${ROOT}/curseforge/CurseForge.AppImage`, 'user-local CurseForge');
+    file(`${external}/curseforge`, 'system package fixture');
     file(`${ROOT}/app/src/main.js`, 'app');
     file(`${ROOT}/unrelated`, 'keep');
     file(`${ROOT}/proton.json`, '{}');
@@ -200,6 +209,7 @@ await Promise.resolve().then(async () => {
     'App-only uninstall must remove launcher desktop entries and icon');
     assert(exists(managedGame) && exists(config) && exists(sharedRuntime) && exists(backup),
         'App-only uninstall must retain managed data, settings, backups and shared runtime');
+    assert(exists(`${ROOT}/curseforge/CurseForge.AppImage`), 'App-only uninstall must retain user-local CurseForge');
 
     file(`${ROOT}/app/src/main.js`, 'app');
     file(backend.bin, 'wrapper');
@@ -220,9 +230,10 @@ await Promise.resolve().then(async () => {
     backend.run = realRun;
     await backend.uninstall(true, false);
     assert(!exists(managedGame) && !exists(`${ROOT}/prefix`) && !exists(`${ROOT}/proton`) &&
-        !exists(`${ROOT}/umu`) && !exists(backup) && !exists(config),
+        !exists(`${ROOT}/umu`) && !exists(`${ROOT}/curseforge`) && !exists(backup) && !exists(config),
     'Full uninstall must remove managed games, prefix, tools, backups and settings');
-    assert(text(`${external}/Data/data.bin`) === 'external' && exists(sharedRuntime) && exists(`${ROOT}/unrelated`),
+    assert(text(`${external}/Data/data.bin`) === 'external' && exists(`${external}/curseforge`) &&
+        exists(sharedRuntime) && exists(`${ROOT}/unrelated`),
         'Full uninstall must preserve external symlink targets, shared runtime and unrelated files');
     file(`${ROOT}/app/src/main.js`, 'app');
     await backend.uninstall(false, true);

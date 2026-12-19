@@ -5,6 +5,11 @@ const timezone = GLib.TimeZone.new_identifier('America/Los_Angeles');
 if (!timezone)
     throw new Error('Pacific time zone data is unavailable.');
 
+export async function runUpdateChecks(first, others) {
+    await first();
+    await Promise.all(others.map(check => check()));
+}
+
 export function latestScheduledDate(now = GLib.DateTime.new_now(timezone)) {
     const pacific = now.to_timezone(timezone);
     return (pacific.get_hour() < 9 ? pacific.add_days(-1) : pacific).format('%F');

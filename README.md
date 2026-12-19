@@ -19,6 +19,8 @@ flags `--gaming` and `--archon` can still prepare those dependencies up front.
 Re-running the installer updates the app without removing games or settings.
 The release archive is SHA-256 checked before installation. This checks
 integrity, not an independent publisher signature.
+The installer reports each step and uses color in supported terminals; set
+`NO_COLOR=1` to disable color. Redirected output is always plain text.
 
 Supported targets are **x86_64 Ubuntu 26.04, Arch Linux, CachyOS, and Fedora**.
 Other distributions
@@ -42,7 +44,7 @@ Fedora uses `python3` and `7zip` for those optional features.
 An existing system UMU skips the portable UMU Python check.
 
 System package installation requires administrator authorization; the base
-installer uses sudo. Application files never need elevated privileges.
+installer uses sudo. User-local application files do not need elevated privileges.
 Inside the app, package installation requires confirmation and a system
 authorization prompt using `pkexec` (normally available on GNOME), or
 `sudo -A` when an askpass helper is configured. If neither is available,
@@ -60,17 +62,24 @@ working unprivileged namespaces; locked-down container environments may not work
 2. Click **Install Battle.net**. The latest stable generic x86_64
    Proton-CachyOS SLR build and portable UMU are downloaded if absent.
    Complete Blizzard's Windows setup and close Battle.net to finish the operation.
-3. Launch Battle.net and install official WoW / WoW Forever there.
+3. Launch Battle.net and install whichever WoW editions you want there.
 4. Use **Select WoW .exe** and **Select Forever .exe** to choose existing clients,
    including clients on another disk. Default `_retail_` / `_forever_` clients
-   in the managed prefix are also detected automatically.
-5. Click **Install / update Archon**. Like the referenced
+   in the managed prefix are also detected automatically. Installed editions
+   are grouped as Retail, Forever, and Classic (including Classic Era and
+   Anniversary). Unrecognized editions appear under **Other editions**.
+   PTR and beta clients are hidden by default; enable **Show PTR / Beta clients**
+   to show them and create their application-menu shortcuts. The preference is
+   remembered. Use **Find / locate** for other install locations. The launcher
+   does not download the games itself.
+5. In **External Apps**, click **Install / update Archon**. Like the referenced
    [Archon updater](https://github.com/Slackwise/archon-linux-updater), this
    extracts the Windows NSIS installer and its `$PLUGINSDIR/app-64.7z` payload.
    It runs the resulting Windows Archon executable through the same Proton prefix.
 
-Application-menu icons directly launch Battle.net, WoW, WoW Forever and Archon
-through Proton, without first opening the launcher window. Use the **ellipsis
+Application-menu icons directly launch Battle.net, detected WoW editions and Archon
+through Proton, and installed CurseForge versions in their selected mode,
+without first opening the launcher window. Use the **ellipsis
 utilities menu > Recreate desktop icons** after installing games or deleting
 shortcuts. It recreates the launcher entry, installed-client entries and artwork.
 These are standard `.desktop` entries, not
@@ -86,17 +95,46 @@ Settings if necessary. This does not promise Windows-only overlay/process
 injection features will work on Linux. Close Archon and other Windows apps before
 updating Archon or Proton.
 
+### CurseForge
+
+In **External Apps**, select a CurseForge version, then click **Install** and confirm:
+
+- On Ubuntu, the official `.deb` installs system-wide through APT, including
+  any required dependencies. Administrator authorization is required and the
+  package's maintainer scripts run as root. The launcher never removes it.
+- The official Linux AppImage is stored user-locally and runs without FUSE.
+  CurseForge officially supports Ubuntu; using it on Arch, CachyOS, Fedora or
+  other distributions is experimental and may not work.
+- The Windows installer runs through Proton in the launcher prefix. The vendor's
+  download currently contains an older installer; compatibility and updates are
+  not guaranteed. If automatic detection fails, use **Locate Windows CurseForge**
+  to select `CurseForge.exe` inside the launcher prefix.
+
+CurseForge downloads use vendor HTTPS without an independently verified
+checksum. In CurseForge, add each WoW game folder manually if it is not detected.
+Installation only happens when requested; opening the launcher does not download it.
+
 ### Startup and update checks
 
-The app automatically checks Proton-CachyOS, launcher-managed UMU, and NVIDIA
-driver status once per scheduled day, around **9 a.m. Pacific time** (PST/PDT).
+The app automatically checks its own latest GitHub release first, then checks
+Proton-CachyOS, launcher-managed UMU, and NVIDIA driver status once per
+scheduled day, around **9 a.m. Pacific time** (PST/PDT).
 If the app is closed, it catches up on the next launch. A failed check is not
 retried automatically until the next scheduled day, and an early catch-up
 prevents another automatic check that day. Use **Utilities > Check
-Proton, UMU and NVIDIA updates** to recheck at any time. Checks do not block
+launcher, Proton, UMU and NVIDIA updates** to recheck at any time. Checks do not block
 normal app controls. Errors are shown independently, never as "up to date."
 Only metadata and package indexes are checked automatically, not application
 binaries. Installation and system changes always require confirmation.
+
+When a launcher update is available, review it and choose **Update**. The app
+checks the release archive against GitHub's published SHA-256 digest and
+replaces its user-local files, preserving games, settings and compatibility
+tools. Restart the launcher to use the new version. Release tags are included
+in packaged builds; older installations and source builds have an unknown
+version and are offered the latest release. Updating changes the installed
+copy, not a development checkout. As with the installer, the digest verifies
+integrity, not an independent publisher signature.
 
 Compact, dismissible in-app notices show available updates and check failures.
 **Details** opens the full result; **Utilities > View update details** remains
@@ -166,7 +204,7 @@ The ellipsis menu provides:
 - **Recreate desktop icons:** recreates the launcher and installed-client entries
   and the original icon artwork; missing clients have their stale entries removed.
 - **Uninstall Linux WoW Launcher:** choose app-only removal or full removal of
-  the launcher's managed Proton, UMU, Wine prefix, Battle.net, Archon, game files,
+  the launcher's managed Proton, UMU, Wine prefix, Battle.net, Archon, user-local CurseForge, game files,
   backups and settings. The app, command, desktop entries and icon are removed
   in both cases. Full removal permanently deletes moved WoW installs, including
   their settings and addons; old-location symlinks to them become broken.
@@ -194,7 +232,7 @@ Choose **Use existing files** to update shortcuts and Archon paths without movin
 the install, or **Move into launcher** to preview and confirm relocation.
 The entire install root moves to the app's `games/World of Warcraft/` (or
 `games/World of Warcraft Forever/` for a Forever-only install). Selecting
-`_retail_` or `_forever_` also includes their parent install and shared Data.
+any detected edition folder also includes its parent install and shared Data.
 Existing destinations are never merged or overwritten. Across filesystems,
 the app copies into staging before committing and removing the original.
 A symlink remains at the old path for existing launchers; client selections,
@@ -214,6 +252,7 @@ are redistributed in this project's releases.
 - Settings: `${XDG_CONFIG_HOME:-~/.config}/linux-wow-launcher/settings.json`
 - Automatic-check schedule: `${XDG_CONFIG_HOME:-~/.config}/linux-wow-launcher/update-schedule.json`
 - Moved games and settings backups: `games/` and `backups/` inside the app's data directory
+- User-local CurseForge AppImage: `curseforge/` inside the app's data directory
 - Entry point: `~/.local/bin/linux-wow-launcher`
 - Application icons/entries: the XDG data directory's `icons/` and `applications/`
 - UMU's runtimes: `${UMU_FOLDERS_PATH:-${XDG_DATA_HOME:-~/.local/share}}/umu` (managed by UMU)
@@ -259,7 +298,7 @@ From the repository, preview actual desktop toasts and in-app notices:
 gjs -m src/main.js --test-update-notifications=ubuntu
 ```
 
-Scenarios: `proton`, `umu`, `ubuntu`, `arch`, `fedora`, `up-to-date`, and `errors`.
+Scenarios: `launcher`, `proton`, `umu`, `ubuntu`, `arch`, `fedora`, `up-to-date`, and `errors`.
 Previews are visibly marked, skip network checks, and disable software
 installation, launches and maintenance. Recheck from Utilities to repeat them.
 These developer flags are intentionally absent from normal command-line help.

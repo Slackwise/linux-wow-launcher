@@ -9,6 +9,13 @@
             "problemMatcher": []
         },
         {
+            "label": "Toasts: Preview launcher update",
+            "type": "process",
+            "command": "gjs",
+            "args": ["-m", "${workspaceFolder}/src/main.js", "--test-update-notifications=launcher"],
+            "problemMatcher": []
+        },
+        {
             "label": "Toasts: Preview Proton update",
             "type": "process",
             "command": "gjs",

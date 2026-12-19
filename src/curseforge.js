@@ -1,0 +1,120 @@
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import {authorization} from './system.js';
+
+const vendor = 'https://curseforge.overwolf.com/downloads';
+const exists = filename => GLib.file_test(filename, GLib.FileTest.EXISTS);
+const path = (...parts) => GLib.build_filenamev(parts);
+
+export class CurseForge {
+    constructor(launcher, root) {
+        this.launcher = launcher;
+        this.root = root;
+    }
+
+    modes() {
+        const modes = [];
+        if (this.launcher.distro()?.curseforgeNativeExecutable)
+            modes.push({id: 'native', label: 'Linux package (system)'});
+        modes.push({id: 'appimage', label: 'Linux AppImage (user-local)'});
+        modes.push({id: 'windows', label: 'Windows via Proton'});
+        return modes;
+    }
+
+    executable(mode) {
+        if (mode === 'native')
+            return this.launcher.distro()?.curseforgeNativeExecutable?.() ?? null;
+        if (mode === 'appimage') {
+            const executable = path(this.root, 'curseforge', 'CurseForge.AppImage');
+            return exists(executable) ? executable : null;
+        }
+        if (mode === 'windows') {
+            const selected = this.launcher.settings.curseforgeWindows;
+            if (selected && exists(selected))
+                return selected;
+            const users = path(this.launcher.prefix, 'drive_c', 'users');
+            for (const user of this.launcher.children(users)) {
+                const programs = path(users, user, 'AppData', 'Local', 'Programs');
+                for (const folder of this.launcher.children(programs)) {
+                    if (!/^curseforge(?:[ -].*)?$/i.test(folder))
+                        continue;
+                    const base = path(programs, folder);
+                    const exe = this.launcher.children(base).find(name => /^curseforge\.exe$/i.test(name));
+                    if (exe)
+                        return path(base, exe);
+                }
+            }
+            return null;
+        }
+        throw new Error(`Unknown CurseForge installation type: ${mode}`);
+    }
+
+    verifyHeader(filename, expected) {
+        const stream = Gio.File.new_for_path(filename).read(null);
+        let bytes;
+        try {
+            bytes = stream.read_bytes(12, null).get_data();
+        } finally {
+            stream.close(null);
+        }
+        if (!expected.every(([offset, value]) => bytes[offset] === value))
+            throw new Error('The downloaded CurseForge file has an unexpected format.');
+    }
+
+    async install(mode) {
+        if (!this.modes().some(option => option.id === mode))
+            throw new Error('This CurseForge installation type is not supported on this distro.');
+        if (this.executable(mode)) {
+            this.launcher.report('CurseForge is already installed for this selection.');
+            return;
+        }
+        if (mode === 'native') {
+            const adapter = this.launcher.distro();
+            const authorize = authorization(this.launcher);
+            if (!authorize)
+                throw new Error('System authorization is unavailable. Install CurseForge using your package manager.');
+            await this.launcher.temporary(async temp => {
+                const deb = path(temp, 'curseforge.deb');
+                await this.launcher.download(`${vendor}/curseforge-latest-linux.deb`, deb);
+                await adapter.installCurseforge(this.launcher, authorize, deb);
+            });
+        } else if (mode === 'appimage') {
+            const folder = path(this.root, 'curseforge');
+            GLib.mkdir_with_parents(folder, 0o700);
+            const staging = path(folder, `.download-${GLib.uuid_string_random()}`);
+            try {
+                await this.launcher.download(`${vendor}/curseforge-latest-linux.AppImage`, staging);
+                this.verifyHeader(staging, [[0, 0x7f], [1, 0x45], [2, 0x4c], [3, 0x46], [8, 0x41], [9, 0x49], [10, 0x02]]);
+                Gio.File.new_for_path(staging).set_attribute_uint32('unix::mode', 0o755, Gio.FileQueryInfoFlags.NONE, null);
+                Gio.File.new_for_path(staging).move(
+                    Gio.File.new_for_path(path(folder, 'CurseForge.AppImage')), Gio.FileCopyFlags.NONE, null, null);
+            } finally {
+                if (exists(staging))
+                    Gio.File.new_for_path(staging).delete(null);
+            }
+        } else {
+            await this.launcher.temporary(async temp => {
+                const installer = path(temp, 'CurseForge-Setup.exe');
+                await this.launcher.download(`${vendor}/curseforge-latest-win64.exe`, installer);
+                this.verifyHeader(installer, [[0, 0x4d], [1, 0x5a]]);
+                this.launcher.report('Complete the CurseForge Windows installer, then close it to finish setup.');
+                await this.launcher.execute(installer);
+            });
+        }
+        if (!this.executable(mode))
+            throw new Error(mode === 'windows' ?
+                'CurseForge setup finished, but its executable was not found. Use Locate Windows app to select it in the launcher prefix.' :
+                'CurseForge setup finished, but its executable was not found.');
+        this.launcher.shortcuts();
+        this.launcher.report('CurseForge installed. Add your WoW game folder in CurseForge if it is not detected.');
+    }
+
+    async prepareLaunch(mode) {
+        const executable = this.executable(mode);
+        if (!executable)
+            throw new Error('Install the selected CurseForge version first.');
+        if (mode === 'windows')
+            return this.launcher.prepareLaunch(executable);
+        return {argv: [executable], options: mode === 'appimage' ? {env: {APPIMAGE_EXTRACT_AND_RUN: '1'}} : {}};
+    }
+}
