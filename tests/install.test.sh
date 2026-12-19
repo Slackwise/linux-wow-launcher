@@ -165,7 +165,7 @@ if command -v gjs >/dev/null && gjs -c 'imports.gi.versions.Gtk="4.0"; imports.g
     [[ $output == *'All required dependencies are already available; no packages will be installed.'* ]]
     [[ $before == "$after" ]]
     original_icon=$(sed -n 's/^Icon=//p' "$desktop")
-    [[ -f "$fixture/data/icons/hicolor/scalable/apps/$original_icon.svg" ]]
+    [[ $original_icon == "$fixture/data/icons/hicolor/scalable/apps/"*.svg && -f $original_icon ]]
     mkdir -p "$fixture/alternate"
     cp -r "$source_dir/src" "$source_dir/data" "$source_dir/bin" "$source_dir/scripts" \
         "$source_dir/LICENSE" "$fixture/alternate/"
@@ -176,7 +176,7 @@ if command -v gjs >/dev/null && gjs -c 'imports.gi.versions.Gtk="4.0"; imports.g
     updated_icon=$(sed -n 's/^Icon=//p' "$desktop")
     [[ $original_icon != "$updated_icon" ]]
     cmp "$fixture/alternate/data/io.github.Slackwise.LinuxWoWLauncher.svg" \
-        "$fixture/data/icons/hicolor/scalable/apps/$updated_icon.svg"
+        "$updated_icon"
     grep -Fx "Icon=$updated_icon" "$fixture/data/applications/io.github.Slackwise.LinuxWoWLauncher.battlenet.desktop"
     if command -v desktop-file-validate >/dev/null; then
         desktop-file-validate "$desktop"

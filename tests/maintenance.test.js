@@ -250,8 +250,12 @@ await Promise.resolve().then(async () => {
     assert(exists(`${home}/.local/share/applications/${APP_ID}.desktop`), 'Recreation must restore the main launcher entry');
     assert(exists(`${home}/.local/share/icons/hicolor/scalable/apps/${APP_ID}.svg`), 'Recreation must restore actual artwork');
     const versionedIcon = `${home}/.local/share/icons/hicolor/scalable/apps/${launcherIconName()}.svg`;
-    assert(exists(versionedIcon) && text(`${home}/.local/share/applications/${APP_ID}.desktop`).includes(`Icon=${launcherIconName()}\n`),
+    assert(exists(versionedIcon) && text(`${home}/.local/share/applications/${APP_ID}.desktop`).includes(`Icon=${versionedIcon}\n`),
         'Desktop entries must refer to the current artwork by its cache-safe name');
+    const artwork = text(versionedIcon);
+    GLib.file_set_contents(versionedIcon, 'damaged icon');
+    backend.recreateShortcuts();
+    assert(text(versionedIcon) === artwork, 'Recreating icons must repair a damaged versioned icon');
     const deleteRoot = await backend.wowInstallRoot('wow');
     await backend.deleteWowFiles('wow', deleteRoot);
     assert(!exists(moved.destination) && exists(backup), 'Deleting games must preserve settings backups');

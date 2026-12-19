@@ -64,6 +64,10 @@ export function desktopQuote(value) {
     return `"${value.replace(/\\/g, '\\\\\\\\').replace(/(["`$])/g, '\\\\$1').replace(/%/g, '%%')}"`;
 }
 
+function desktopValue(value) {
+    return value.replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/\r/g, '\\r').replace(/\t/g, '\\t');
+}
+
 function iconSource() {
     return Gio.File.new_for_uri(import.meta.url).get_parent().get_parent()
         .get_child('data').get_child(`${APP_ID}.svg`);
@@ -75,13 +79,32 @@ export function launcherIconName() {
     return `${APP_ID}-${digest.slice(0, 12)}`;
 }
 
-function installVersionedIcon() {
-    const icons = path(GLib.get_user_data_dir(), 'icons', 'hicolor', 'scalable', 'apps');
+function installVersionedIcon(forceRefresh = false) {
+    const theme = path(GLib.get_user_data_dir(), 'icons', 'hicolor');
+    const icons = path(theme, 'scalable', 'apps');
     GLib.mkdir_with_parents(icons, 0o755);
     const name = launcherIconName();
     const destination = Gio.File.new_for_path(path(icons, `${name}.svg`));
-    if (!destination.query_exists(null))
-        iconSource().copy(destination, Gio.FileCopyFlags.NONE, null, null);
+    let copy = true;
+    if (destination.query_exists(null)) {
+        const [, bytes] = GLib.file_get_contents(destination.get_path());
+        const digest = GLib.compute_checksum_for_data(GLib.ChecksumType.SHA256, bytes);
+        copy = `${APP_ID}-${digest.slice(0, 12)}` !== name;
+    }
+    if (copy)
+        iconSource().copy(destination, Gio.FileCopyFlags.OVERWRITE, null, null);
+    if (copy || forceRefresh) {
+        const directory = Gio.File.new_for_path(theme);
+        const previous = directory.query_info(Gio.FILE_ATTRIBUTE_TIME_MODIFIED, Gio.FileQueryInfoFlags.NONE, null)
+            .get_attribute_uint64(Gio.FILE_ATTRIBUTE_TIME_MODIFIED);
+        const cache = directory.get_child('icon-theme.cache');
+        const cacheTime = cache.query_exists(null) ?
+            cache.query_info(Gio.FILE_ATTRIBUTE_TIME_MODIFIED, Gio.FileQueryInfoFlags.NONE, null)
+                .get_attribute_uint64(Gio.FILE_ATTRIBUTE_TIME_MODIFIED) : 0;
+        // GTK checks whole seconds and ignores caches older than the theme directory.
+        const seconds = Math.max(Math.floor(GLib.get_real_time() / 1000000), previous, cacheTime) + 1;
+        directory.set_attribute_uint64(Gio.FILE_ATTRIBUTE_TIME_MODIFIED, seconds, Gio.FileQueryInfoFlags.NONE, null);
+    }
     return name;
 }
 
@@ -89,10 +112,11 @@ export function installLauncherDesktop(bin) {
     const applications = path(GLib.get_user_data_dir(), 'applications');
     const icons = path(GLib.get_user_data_dir(), 'icons', 'hicolor', 'scalable', 'apps');
     GLib.mkdir_with_parents(applications, 0o755);
-    const name = installVersionedIcon();
+    const name = installVersionedIcon(true);
+    const icon = desktopValue(path(icons, `${name}.svg`));
     iconSource().copy(Gio.File.new_for_path(path(icons, `${APP_ID}.svg`)), Gio.FileCopyFlags.OVERWRITE, null, null);
     GLib.file_set_contents(path(applications, `${APP_ID}.desktop`),
-        `[Desktop Entry]\nType=Application\nName=Linux WoW Launcher\nComment=Battle.net, World of Warcraft and Archon with Proton-CachyOS\nExec=/usr/bin/env ${desktopQuote(bin)}\nIcon=${name}\nTerminal=false\nCategories=Game;\nStartupNotify=true\n`);
+        `[Desktop Entry]\nType=Application\nName=Linux WoW Launcher\nComment=Battle.net, World of Warcraft and Archon with Proton-CachyOS\nExec=/usr/bin/env ${desktopQuote(bin)}\nIcon=${icon}\nTerminal=false\nCategories=Game;\nStartupNotify=true\n`);
     const enumerator = Gio.File.new_for_path(applications).enumerate_children(
         'standard::name,standard::type', Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, null);
     try {
@@ -108,7 +132,7 @@ export function installLauncherDesktop(bin) {
             const [, bytes] = GLib.file_get_contents(target);
             const contents = new TextDecoder().decode(bytes);
             const updated = /^Icon=.*$/m.test(contents) ?
-                contents.replace(/^Icon=.*$/m, `Icon=${name}`) : `${contents.trimEnd()}\nIcon=${name}\n`;
+                contents.replace(/^Icon=.*$/m, () => `Icon=${icon}`) : `${contents.trimEnd()}\nIcon=${icon}\n`;
             if (updated !== contents)
                 GLib.file_set_contents(target, updated);
         }
@@ -1106,6 +1130,7 @@ export class Launcher {
         const applications = path(GLib.get_user_data_dir(), 'applications');
         GLib.mkdir_with_parents(applications, 0o755);
         const iconName = installVersionedIcon();
+        const icon = desktopValue(path(GLib.get_user_data_dir(), 'icons', 'hicolor', 'scalable', 'apps', `${iconName}.svg`));
         const labels = {battlenet: 'Battle.net', wow: 'World of Warcraft', forever: 'World of Warcraft Forever', archon: 'Archon'};
         for (const mode of this.curseforge.modes())
             labels[`curseforge-${mode.id}`] = `CurseForge (${mode.label})`;
@@ -1129,7 +1154,7 @@ export class Launcher {
                     Gio.File.new_for_path(filename).delete(null);
                 continue;
             }
-            const content = `[Desktop Entry]\nType=Application\nName=${label}\nExec=/usr/bin/env ${desktopQuote(this.bin)} --launch ${kind}\nIcon=${iconName}\nTerminal=false\nCategories=Game;\n`;
+            const content = `[Desktop Entry]\nType=Application\nName=${label}\nExec=/usr/bin/env ${desktopQuote(this.bin)} --launch ${kind}\nIcon=${icon}\nTerminal=false\nCategories=Game;\n`;
             GLib.file_set_contents(path(applications, `${APP_ID}.${kind}.desktop`), content);
         }
     }

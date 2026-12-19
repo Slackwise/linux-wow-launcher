@@ -1,12 +1,13 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import Gtk from 'gi://Gtk?version=4.0';
 
 const temporary = GLib.dir_make_tmp('linux-wow-launcher-notifications-tests-XXXXXX');
 GLib.setenv('XDG_DATA_HOME', `${temporary}/data`, true);
 GLib.setenv('XDG_CONFIG_HOME', `${temporary}/config`, true);
 GLib.setenv('GIO_USE_VFS', 'local', true);
 GLib.setenv('GTK_A11Y', 'none', true);
-const {APP_ID, installLauncherDesktop, startProcess, finishProcess} = await import('../src/core.js');
+const {APP_ID, installLauncherDesktop, launcherIconName, startProcess, finishProcess} = await import('../src/core.js');
 const {notificationPreview, publishUpdateNotifications} = await import('../src/notifications.js');
 const received = [];
 const objects = [];
@@ -42,7 +43,43 @@ function own(name, path, xml, implementation) {
 
 let failed = false;
 try {
+    Gtk.init();
+    const iconRoot = `${temporary}/data/icons`;
+    GLib.mkdir_with_parents(`${iconRoot}/hicolor/scalable/apps`, 0o755);
+    const theme = new Gtk.IconTheme();
+    theme.set_theme_name('hicolor');
+    theme.set_search_path([iconRoot, ...GLib.get_system_data_dirs().map(dir => `${dir}/icons`)]);
+    const iconName = launcherIconName();
+    assert(!theme.has_icon(iconName), 'Test icon must not exist before installation');
+    await new Promise(resolve => GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
+        resolve();
+        return GLib.SOURCE_REMOVE;
+    }));
     installLauncherDesktop('/usr/bin/gjs');
+    assert(GLib.file_test(`${iconRoot}/hicolor/scalable/apps/${iconName}.svg`, GLib.FileTest.EXISTS),
+        `Installed icon is missing from ${iconRoot}`);
+    const appInfo = Gio.AppInfo.get_all().find(info => info.get_id() === `${APP_ID}.desktop`);
+    const desktopIcon = appInfo?.get_icon();
+    assert(desktopIcon instanceof Gio.FileIcon &&
+        desktopIcon.get_file().get_path() === `${iconRoot}/hicolor/scalable/apps/${iconName}.svg`,
+    'Desktop entries must load the current artwork directly, even before icon themes rescan');
+    await new Promise((resolve, reject) => {
+        let attempts = 0;
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+            if (theme.has_icon(iconName)) {
+                resolve();
+                return GLib.SOURCE_REMOVE;
+            }
+            if (++attempts >= 100) {
+                reject(new Error('A running icon theme did not discover the newly installed icon'));
+                return GLib.SOURCE_REMOVE;
+            }
+            return GLib.SOURCE_CONTINUE;
+        });
+    });
+    const iconFile = theme.lookup_icon(iconName, null, 64, 1, Gtk.TextDirection.NONE, 0).get_file();
+    assert(iconFile?.get_path() === `${iconRoot}/hicolor/scalable/apps/${iconName}.svg`,
+        'The running icon theme must resolve the installed artwork');
     const sent = [];
     const withdrawn = [];
     const fakeApp = {

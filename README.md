@@ -84,9 +84,9 @@ Recreate desktop icons** after installing games or deleting
 shortcuts. It recreates the launcher entry, installed-client entries and artwork.
 These are standard `.desktop` entries, not
 files copied to the physical desktop (GNOME desktop-icon support is optional).
-The included icon is original artwork, not Blizzard or Archon branding.
-Icon names change with the artwork to avoid stale desktop caches. If a running
-window still shows an old icon after updating, close and reopen the launcher.
+Desktop entries refer directly to a content-versioned icon, and installation
+refreshes the user icon theme. If a running window still shows an old icon after
+updating, close and reopen the launcher.
 
 Archon discovers `C:\Program Files (x86)\World of Warcraft\_retail_` and
 `_forever_` on a fresh profile. Selecting external clients creates symlinks at
