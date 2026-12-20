@@ -1735,7 +1735,7 @@ app.connect('activate', () => {
         ['games', 'WoW Games', 'applications-games-symbolic'],
         ['apps', 'WoW Apps', 'applications-utilities-symbolic'],
         ['updates', 'Updates', 'software-update-available-symbolic'],
-        ['troubleshooting', 'Troubleshooting', 'preferences-system-symbolic'],
+        ['troubleshooting', 'Troubleshooting', 'dialog-warning-symbolic'],
         ['preferences', 'Preferences', 'emblem-system-symbolic'],
     ];
     for (const [id, title, icon] of pageDefinitions) {
