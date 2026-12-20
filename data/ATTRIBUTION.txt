@@ -1,0 +1,12 @@
+Proton logo (proton.png)
+Attributed by Wikimedia Commons to Valve Software and CodeWeavers.
+Source: https://commons.wikimedia.org/wiki/File:ProtonLogo.jpg
+License: Creative Commons Attribution-ShareAlike 4.0 International
+https://creativecommons.org/licenses/by-sa/4.0/
+Changes: cropped to a square and converted from JPEG to PNG.
+
+NVIDIA icon (nvidia.svg)
+Source: https://github.com/simple-icons/simple-icons/blob/develop/icons/nvidia.svg
+License: CC0 1.0 Universal
+https://creativecommons.org/publicdomain/zero/1.0/
+Changes: added color.
