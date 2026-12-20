@@ -69,6 +69,13 @@ if ! command -v gjs >/dev/null || ! gjs -c 'imports.gi.versions.Gtk="4.0"; impor
         manual) error "GTK 4 introspection is required."; exit 1 ;;
     esac
 fi
+if ! command -v gjs >/dev/null || ! gjs -c 'imports.gi.versions.Adw="1"; const Adw=imports.gi.Adw; if (!Adw.NavigationSplitView || !Adw.Breakpoint) imports.system.exit(1)' >/dev/null 2>&1; then
+    case "$manager" in
+        apt) packages+=(gir1.2-adw-1) ;;
+        pacman|dnf) packages+=(libadwaita) ;;
+        manual) error "libadwaita 1.4 or newer with introspection is required."; exit 1 ;;
+    esac
+fi
 if $gaming && ! command -v umu-run >/dev/null; then
     need python3 python3 python python3
 fi
@@ -106,6 +113,10 @@ for program in gjs curl tar xz sha256sum; do
     fi
 done
 gjs -c 'imports.gi.versions.Gtk="4.0"; imports.gi.Gtk'
+if ! gjs -c 'imports.gi.versions.Adw="1"; const Adw=imports.gi.Adw; if (!Adw.NavigationSplitView || !Adw.Breakpoint) imports.system.exit(1)'; then
+    error "libadwaita 1.4 or newer with introspection is required. Install it using your distro's package manager."
+    exit 1
+fi
 
 step 2 "Preparing application source"
 temporary=$(mktemp -d -t linux-wow-launcher-install-XXXXXX)

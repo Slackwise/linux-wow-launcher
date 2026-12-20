@@ -12,7 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install test dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gjs gir1.2-gtk-4.0 librsvg2-common xvfb dbus-x11 desktop-file-utils shellcheck
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gjs gir1.2-gtk-4.0 gir1.2-adw-1 librsvg2-common xvfb dbus-x11 desktop-file-utils shellcheck
       - name: Validate scripts and backend
         run: |
           shellcheck install.sh bin/linux-wow-launcher scripts/package.sh tests/install.test.sh tests/release.test.sh

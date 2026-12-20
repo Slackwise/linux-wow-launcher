@@ -14,6 +14,7 @@ for manager in apt-get pacman; do
     done
     cat > "$fixture/gjs" <<'STUB'
 #!/bin/bash
+if [[ ${2:-} == *'imports.gi.versions.Adw'* && ! -f $TEST_ADW_PRESENT ]]; then exit 1; fi
 exit 0
 STUB
     cat > "$fixture/bin/sudo" <<'STUB'
@@ -27,6 +28,9 @@ printf '%s\n' "$*" >> "$TEST_LOG"
 if [[ ${1:-} == install || ${1:-} == -S ]]; then
     ln -sf "$TEST_GJS" "$TEST_BIN/gjs"
     ln -sf "$TEST_CURL" "$TEST_BIN/curl"
+    if [[ " $* " == *' gir1.2-adw-1 '* || " $* " == *' libadwaita '* ]]; then
+        : > "$TEST_ADW_PRESENT"
+    fi
 fi
 STUB
     ln -s "$(command -v ln)" "$fixture/bin/ln"
@@ -35,7 +39,7 @@ STUB
         PATH="$fixture/bin" HOME="$fixture/home" \
             XDG_DATA_HOME="$fixture/data" XDG_CONFIG_HOME="$fixture/config" \
             TEST_LOG="$fixture/packages.log" TEST_BIN="$fixture/bin" \
-            TEST_GJS="$fixture/gjs" TEST_CURL="$real_curl" \
+            TEST_GJS="$fixture/gjs" TEST_CURL="$real_curl" TEST_ADW_PRESENT="$fixture/adw-present" \
             /bin/bash "$source_dir/install.sh" --from-source="$source_dir"
     }
     output=$(run_installer)
@@ -46,9 +50,9 @@ STUB
     [[ $output == *"$completion" && $output != *$'\033'* ]]
     if [[ $manager == apt-get ]]; then
         grep -Fx 'update' "$fixture/packages.log"
-        grep -Fx 'install -y --no-install-recommends gjs curl gir1.2-gtk-4.0' "$fixture/packages.log"
+        grep -Fx 'install -y --no-install-recommends gjs curl gir1.2-gtk-4.0 gir1.2-adw-1' "$fixture/packages.log"
     else
-        grep -Fx -- '-S --needed gjs curl gtk4' "$fixture/packages.log"
+        grep -Fx -- '-S --needed gjs curl gtk4 libadwaita' "$fixture/packages.log"
     fi
     if grep -E 'python|7zip|umu|proton' "$fixture/packages.log"; then
         echo "Base installation requested an optional dependency." >&2
@@ -68,6 +72,15 @@ STUB
     output=$(run_installer)
     [[ $output == *'All required dependencies are already available; no packages will be installed.'* ]]
     [[ $(wc -l < "$fixture/packages.log") == "$before" ]]
+    rm "$fixture/adw-present"
+    output=$(run_installer)
+    if [[ $manager == apt-get ]]; then
+        [[ $output == *'Installing only missing dependencies: gir1.2-adw-1'* ]]
+        grep -Fx 'install -y --no-install-recommends gir1.2-adw-1' "$fixture/packages.log"
+    else
+        [[ $output == *'Installing only missing dependencies: libadwaita'* ]]
+        grep -Fx -- '-S --needed libadwaita' "$fixture/packages.log"
+    fi
 done
 
 expected_version=$(<"$source_dir/VERSION")
@@ -95,7 +108,7 @@ run_release_installer() {
     PATH="$fixture/bin" HOME="$fixture/home" \
         XDG_DATA_HOME="$fixture/data" XDG_CONFIG_HOME="$fixture/config" \
         TEST_LOG="$fixture/packages.log" TEST_BIN="$fixture/bin" \
-        TEST_GJS="$fixture/gjs" TEST_CURL="$real_curl" TEST_RELEASE="$fixture/release" \
+        TEST_GJS="$fixture/gjs" TEST_CURL="$real_curl" TEST_RELEASE="$fixture/release" TEST_ADW_PRESENT="$fixture/adw-present" \
         /bin/bash "$source_dir/install.sh"
 }
 output=$(run_release_installer)
@@ -130,7 +143,7 @@ if command -v script >/dev/null; then
         PATH="$fixture/bin" HOME="$fixture/home" \
             XDG_DATA_HOME="$fixture/data" XDG_CONFIG_HOME="$fixture/config" \
             TEST_LOG="$fixture/packages.log" TEST_BIN="$fixture/bin" \
-            TEST_GJS="$fixture/gjs" TEST_CURL="$real_curl" TEST_SOURCE="$source_dir" \
+            TEST_GJS="$fixture/gjs" TEST_CURL="$real_curl" TEST_SOURCE="$source_dir" TEST_ADW_PRESENT="$fixture/adw-present" \
             "$script_tool" -q -e -c 'exec /bin/bash "$TEST_SOURCE/install.sh" --from-source="$TEST_SOURCE"' /dev/null
     }
     output=$(TERM=xterm NO_COLOR='' run_installer_tty)
@@ -141,7 +154,7 @@ if command -v script >/dev/null; then
     [[ $output != *$'\033'* ]]
 fi
 
-if command -v gjs >/dev/null && gjs -c 'imports.gi.versions.Gtk="4.0"; imports.gi.Gtk' >/dev/null 2>&1; then
+if command -v gjs >/dev/null && gjs -c 'imports.gi.versions.Gtk="4.0"; imports.gi.Gtk; imports.gi.versions.Adw="1"; const Adw=imports.gi.Adw; if (!Adw.NavigationSplitView || !Adw.Breakpoint) imports.system.exit(1)' >/dev/null 2>&1; then
     fixture="$temporary/real-install"
     mkdir -p "$fixture/bin" "$fixture/home"
     for program in id tar xz sha256sum mktemp mkdir realpath install rm curl gjs; do

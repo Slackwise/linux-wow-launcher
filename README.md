@@ -31,14 +31,14 @@ Only missing dependencies are requested from the system package manager:
 
 | Feature | Dependencies |
 | --- | --- |
-| Window and downloads | GJS, GTK 4 introspection, curl, tar, xz, coreutils |
+| Window and downloads | GJS, GTK 4 and libadwaita 1.4+ introspection, curl, tar, xz, coreutils |
 | Proton outside Steam | Existing `umu-run`, or Python 3 for the downloaded portable UMU |
 | Battle.net | Host 32-bit C/Vulkan runtime and graphics libraries matching the installed driver |
 | Windows Archon extraction | 7-Zip (`7zz` or `7z`) |
 
-Ubuntu uses APT (`gjs`, `gir1.2-gtk-4.0`, `curl`, `tar`, `xz-utils`, `coreutils`).
-Arch and CachyOS use pacman (`gjs`, `gtk4`, `curl`, `tar`, `xz`, `coreutils`).
-Fedora uses DNF (`gjs`, `gtk4`, `curl`, `tar`, `xz`, `coreutils`).
+Ubuntu uses APT (`gjs`, `gir1.2-gtk-4.0`, `gir1.2-adw-1`, `curl`, `tar`, `xz-utils`, `coreutils`).
+Arch and CachyOS use pacman (`gjs`, `gtk4`, `libadwaita`, `curl`, `tar`, `xz`, `coreutils`).
+Fedora uses DNF (`gjs`, `gtk4`, `libadwaita`, `curl`, `tar`, `xz`, `coreutils`).
 For optional features, the app installs `python3` on Ubuntu or `python` on
 Arch/CachyOS, and `7zip` on either, only if their commands are missing.
 Fedora uses `python3` and `7zip` for those optional features.
@@ -82,11 +82,15 @@ working unprivileged namespaces; locked-down container environments may not work
 
 ## Use
 
-The GTK interface follows GNOME's preferences layout: grouped, rounded lists
-with symbolic icons, contextual action menus, and a persistent progress area.
-It uses the current GTK theme, including dark and high-contrast themes, without
-requiring libadwaita. The resizable window has no maximize button and scrolls
-as more clients or update notices appear.
+The interface uses the same libadwaita split view and header bars as GNOME Settings,
+with **WoW Games**,
+**WoW Apps**, **Updates**, **Troubleshooting**, and **Preferences** pages.
+Each page uses grouped lists, symbolic icons, and contextual action menus;
+a compact status bar remains visible at the bottom.
+It follows the system's light, dark and high-contrast preferences. The sidebar
+collapses on narrow windows; the resizable window has no maximize button and
+scrolls as more clients or update notices appear. If an existing installation
+was updated without libadwaita, rerun the installer to add the missing dependency.
 
 Application rows use the bundled Battle.net, Archon, CurseForge, and known WoW
 edition icons. Unrecognized WoW editions can use icons extracted from their
@@ -94,7 +98,7 @@ executables and cached locally. Selecting a client,
 installing an app, or choosing **Recreate desktop icons** refreshes them.
 Unavailable artwork uses a symbolic fallback.
 
-**Wine / Proton > Force Stop All**, above Battle.net, terminates the launcher's
+**Troubleshooting > Wine / Proton > Force Stop All** terminates the launcher's
 shared Windows session after confirmation. This stops Battle.net, games, Archon
 and Windows CurseForge; unsaved work can be lost and downloads interrupted.
 It does not stop unrelated Wine prefixes or native Linux companions.
@@ -162,7 +166,7 @@ window is hidden, the window reopens so the launcher remains accessible.
 
 Application-menu icons launch detected WoW editions through Battle.net, Battle.net
 and Archon through Proton, and installed CurseForge versions in their selected mode,
-without first opening the launcher window. Use **Application menu >
+without first opening the launcher window. Use **Troubleshooting >
 Recreate desktop icons** after installing games or deleting
 shortcuts. It recreates the launcher entry, installed-client entries and artwork.
 Proton launches use `run` rather than `waitforexitandrun`, so WoW and external
@@ -287,8 +291,8 @@ Proton-CachyOS, launcher-managed UMU, and NVIDIA driver status once per
 scheduled day, around **9 a.m. Pacific time** (PST/PDT).
 If the app is closed, it catches up on the next launch. A failed check is not
 retried automatically until the next scheduled day, and an early catch-up
-prevents another automatic check that day. Use **Application menu > Check
-launcher, Proton, UMU and NVIDIA updates** to recheck at any time. While checks
+prevents another automatic check that day. Use **Updates > Check for updates**
+to recheck at any time. While checks
 or other operations run, the app shows an activity bar and temporarily disables
 other controls. The bar indicates activity, not a percentage; controls return
 when processing finishes. Running games do not keep the controls disabled.
@@ -306,7 +310,12 @@ older numbered release. Updating changes the installed
 copy, not a development checkout. As with the installer, the digest verifies
 integrity, not an independent publisher signature.
 
-Compact, dismissible in-app notices show available updates and check failures.
+The **Updates** page shows the status of each check, including
+checks not yet run, available updates and failures. Compact, dismissible notices
+in the section provide update actions; dismissing one does not remove its status.
+Its sidebar badge counts update categories (launcher, Proton, UMU, and NVIDIA),
+not individual packages or check failures. If a later check fails, the last known
+pending count is kept until that category is checked successfully.
 **Details** opens the full result; **Application menu > View update details** remains
 available after dismissal. Proton and portable UMU updates require confirmation
 and stay user-local. Older Proton versions and game files stay. Portable UMU

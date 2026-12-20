@@ -1,5 +1,6 @@
 import Gtk from 'gi://Gtk?version=4.0';
 import Gdk from 'gi://Gdk?version=4.0';
+import Pango from 'gi://Pango';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import {APP_ID, ROOT, Launcher, isWowKind, isWowTestClient, launcherIconName, wowEditionLabel, wowEditionGroup, startProcess, finishProcess} from './core.js';
@@ -20,7 +21,27 @@ if ((args[0] === '--launch' && args.length !== 2) ||
     printerr('Usage: linux-wow-launcher [--launch <application>]');
     imports.system.exit(2);
 }
-const app = new Gtk.Application({
+let Adw;
+if (args[0] !== '--launch') {
+    try {
+        imports.gi.versions.Adw = '1';
+        Adw = imports.gi.Adw;
+        if (!Adw.NavigationSplitView || !Adw.Breakpoint)
+            throw new Error('libadwaita 1.4 or newer is required.');
+    } catch (error) {
+        const detail = 'Install libadwaita 1.4 or newer, or rerun the Linux WoW Launcher installer to install missing dependencies.';
+        printerr(`${detail}\n${error.message}`);
+        Gtk.init();
+        const loop = new GLib.MainLoop(null, false);
+        const dialog = new Gtk.MessageDialog({modal: true, message_type: Gtk.MessageType.ERROR,
+            buttons: Gtk.ButtonsType.CLOSE, text: 'Missing launcher dependency', secondary_text: detail});
+        dialog.connect('response', () => { dialog.destroy(); loop.quit(); });
+        dialog.present();
+        loop.run();
+        imports.system.exit(1);
+    }
+}
+const app = new (Adw ? Adw.Application : Gtk.Application)({
     application_id: APP_ID,
     flags: preview || smokeTest ? Gio.ApplicationFlags.NON_UNIQUE : Gio.ApplicationFlags.FLAGS_NONE,
 });
@@ -62,6 +83,10 @@ let protonNotice;
 let launcherNotice;
 let umuNotice;
 let driverNotice;
+const updateStatusLabels = {};
+const pendingUpdates = {launcher: false, proton: false, umu: false, driver: false};
+let updatesBadge;
+let updatesSidebarRow;
 let protonDetails = 'Proton-CachyOS has not been checked yet.';
 let launcherDetails = 'Linux WoW Launcher has not been checked yet.';
 let umuDetails = 'UMU has not been checked yet.';
@@ -486,9 +511,27 @@ function setNotice(notice, text, show, warning = false) {
     notice.bar.set_revealed(show);
 }
 
+function updatePending(kind, available) {
+    pendingUpdates[kind] = Boolean(available);
+    if (!updatesBadge)
+        return;
+    const count = Object.values(pendingUpdates).filter(Boolean).length;
+    updatesBadge.set_label(String(count));
+    updatesBadge.set_visible(count > 0);
+    updatesSidebarRow.update_property([Gtk.AccessibleProperty.LABEL],
+        [count ? `Updates, ${count} pending` : 'Updates']);
+    if (count)
+        updatesSidebarRow.add_css_class('updates-pending');
+    else
+        updatesSidebarRow.remove_css_class('updates-pending');
+}
+
 function showProtonCheck(check) {
     protonCheck = check;
+    updatePending('proton', check.updateAvailable);
     protonDetails = `Installed: ${check.installedVersion ?? 'none'}\nLatest: ${check.latestVersion}\n${check.updateAvailable ? 'A user-local install/update is available.' : 'Proton-CachyOS is up to date.'}`;
+    updateStatusLabels.proton.set_label(check.updateAvailable ?
+        `${check.installedVersion ? 'Update' : 'Install'} available: ${check.latestVersion}` : `Up to date: ${check.latestVersion}`);
     setNotice(protonNotice, `Proton-CachyOS ${check.latestVersion} is available.`, check.updateAvailable);
     setButtonLabel(protonUpdateButton, check.installedVersion ? 'Update' : 'Install');
     protonUpdateButton.set_visible(check.updateAvailable);
@@ -496,14 +539,18 @@ function showProtonCheck(check) {
 
 function showLauncherCheck(check) {
     launcherCheck = check;
+    updatePending('launcher', check.updateAvailable);
     launcherDetails = `Installed: ${check.installedVersion ?? 'unknown (source or older installation)'}\nLatest: ${check.latestVersion}\n${check.updateAvailable ? 'A user-local update is available. Restart after installing.' : 'Linux WoW Launcher is up to date.'}`;
+    updateStatusLabels.launcher.set_label(check.updateAvailable ? `Update available: ${check.latestVersion}` : `Up to date: ${check.latestVersion}`);
     setNotice(launcherNotice, `Linux WoW Launcher ${check.latestVersion} is available.`, check.updateAvailable);
     launcherUpdateButton.set_visible(check.updateAvailable);
 }
 
 function showUmuCheck(check) {
     umuCheck = check;
+    updatePending('umu', check.updateAvailable);
     umuDetails = check.message ?? `Installed: ${check.installedVersion ?? 'unknown'}\nLatest: ${check.latestVersion}\n${check.updateAvailable ? 'A user-local update is available.' : 'Portable UMU is up to date.'}`;
+    updateStatusLabels.umu.set_label(check.message ?? (check.updateAvailable ? `Update available: ${check.latestVersion}` : `Up to date: ${check.latestVersion}`));
     setNotice(umuNotice, `UMU ${check.latestVersion} is available.`, check.updateAvailable);
     umuUpdateButton.set_visible(check.updateAvailable);
 }
@@ -514,8 +561,10 @@ function showDriverCheck(check) {
     const updates = Boolean(check.updates?.length);
     const missing = Boolean(check.hardware && (!check.runningVersion || check.advisory));
     const install = check.plan?.onlyUpgrade === false;
+    updatePending('driver', updates || install);
     const summary = updates ? check.plan ? 'NVIDIA driver updates are available.' : 'NVIDIA updates are available. Update using your distro tools.' :
         'NVIDIA driver setup needs attention.';
+    updateStatusLabels.driver.set_label(updates || missing || install ? summary : check.message);
     setNotice(driverNotice, summary, updates || missing || install, missing && !check.plan);
     setButtonLabel(driverUpdateButton, install ? 'Install' : 'Update');
     driverUpdateButton.set_visible(Boolean(check.plan) && (updates || install || missing));
@@ -524,6 +573,7 @@ function showDriverCheck(check) {
 function showCheckFailure(kind, error) {
     const message = error.message ?? String(error);
     console.error(message);
+    updateStatusLabels[kind].set_label('Check failed. View details.');
     if (kind === 'launcher') {
         launcherDetails = `Launcher update check failed: ${message}`;
         launcherUpdateButton.set_visible(false);
@@ -589,6 +639,8 @@ async function checkUpdates(nested = false) {
     launcherDetails = 'Checking latest Linux WoW Launcher release...';
     umuDetails = 'Checking UMU...';
     driverDetails = 'Checking NVIDIA graphics and distro packages...';
+    for (const label of Object.values(updateStatusLabels))
+        label.set_label('Checking...');
     setNotice(protonNotice, '', false);
     setNotice(launcherNotice, '', false);
     setNotice(umuNotice, '', false);
@@ -1615,13 +1667,12 @@ app.connect('activate', () => {
     launcher = new Launcher(report, confirmPackages);
     updateSchedule = new UpdateSchedule();
     drivers = new DriverUpdates(launcher);
-    window = new Gtk.ApplicationWindow({
-        application: app, title: 'Linux WoW Launcher', default_width: 720, default_height: 760,
+    window = new Adw.ApplicationWindow({
+        application: app, title: 'Linux WoW Launcher', default_width: 920, default_height: 760,
     });
     window.add_css_class('launcher-window');
     const css = new Gtk.CssProvider();
     css.load_from_data(`
-        .launcher-window { background-color: @theme_bg_color; }
         .launcher-card {
             background-color: @theme_base_color;
             border: 1px solid alpha(@theme_fg_color, 0.16);
@@ -1636,6 +1687,14 @@ app.connect('activate', () => {
         }
         .launcher-row { padding: 12px; min-height: 48px; }
         .launcher-description { font-size: 0.9em; }
+        .navigation-sidebar .updates-pending { color: #c01c28; }
+        .launcher-update-count {
+            background-color: #c01c28;
+            color: white;
+            border-radius: 999px;
+            padding: 2px 8px;
+            font-weight: bold;
+        }
         .launcher-version {
             padding: 3px 8px;
             border-radius: 12px;
@@ -1644,48 +1703,129 @@ app.connect('activate', () => {
         }
         .launcher-status {
             border-top: 1px solid alpha(@theme_fg_color, 0.16);
-            padding: 12px 24px;
+            padding: 6px 12px;
         }
-        .launcher-status progressbar trough { min-height: 6px; }
+        .launcher-status progressbar trough { min-height: 4px; }
     `, -1);
     Gtk.StyleContext.add_provider_for_display(window.get_display(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
     window.set_icon_name(launcherIconName());
     const menuModels = menus();
-    const header = new Gtk.HeaderBar();
+    const header = new Adw.HeaderBar();
+    const contentHeader = new Adw.HeaderBar();
     const gtkSettings = Gtk.Settings.get_for_display(window.get_display());
-    const updateDecorationLayout = () => header.set_decoration_layout(withoutMaximize(gtkSettings.gtk_decoration_layout));
+    const updateDecorationLayout = () => {
+        const layout = withoutMaximize(gtkSettings.gtk_decoration_layout);
+        header.set_decoration_layout(layout);
+        contentHeader.set_decoration_layout(layout);
+    };
     gtkSettings.connect('notify::gtk-decoration-layout', updateDecorationLayout);
     updateDecorationLayout();
     const applicationMenu = menuButton(menuModels.application, 'Application menu', 'open-menu-symbolic');
     interactiveAreas.push(applicationMenu);
     header.pack_end(applicationMenu);
-    window.set_titlebar(header);
-    const box = new Gtk.Box({
-        orientation: Gtk.Orientation.VERTICAL, spacing: 24,
-        margin_top: 24, margin_bottom: 24, margin_start: 24, margin_end: 24,
+    header.set_title_widget(new Gtk.Label({label: 'Linux WoW Launcher', ellipsize: Pango.EllipsizeMode.END}));
+    const pageTitle = new Gtk.Label({ellipsize: Pango.EllipsizeMode.END});
+    contentHeader.set_title_widget(pageTitle);
+    const stack = new Gtk.Stack({hexpand: true, vexpand: true});
+    const sidebar = new Gtk.ListBox({selection_mode: Gtk.SelectionMode.SINGLE});
+    sidebar.add_css_class('navigation-sidebar');
+    sidebar.update_property([Gtk.AccessibleProperty.LABEL], ['Launcher sections']);
+    const pages = {};
+    const pageDefinitions = [
+        ['games', 'WoW Games', 'applications-games-symbolic'],
+        ['apps', 'WoW Apps', 'applications-utilities-symbolic'],
+        ['updates', 'Updates', 'software-update-available-symbolic'],
+        ['troubleshooting', 'Troubleshooting', 'preferences-system-symbolic'],
+        ['preferences', 'Preferences', 'emblem-system-symbolic'],
+    ];
+    for (const [id, title, icon] of pageDefinitions) {
+        const content = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL, spacing: 24, vexpand: true,
+            margin_top: 24, margin_bottom: 24, margin_start: 24, margin_end: 24,
+        });
+        const scroll = new Gtk.ScrolledWindow({hscrollbar_policy: Gtk.PolicyType.AUTOMATIC,
+            vscrollbar_policy: Gtk.PolicyType.AUTOMATIC, hexpand: true, vexpand: true, child: content});
+        stack.add_named(scroll, id);
+        pages[id] = {content, scroll};
+        const row = new Gtk.ListBoxRow({activatable: true});
+        const rowContent = new Gtk.Box({spacing: 12});
+        rowContent.append(new Gtk.Image({icon_name: icon, pixel_size: 16}));
+        rowContent.append(new Gtk.Label({label: title, xalign: 0, hexpand: true}));
+        if (id === 'updates') {
+            updatesSidebarRow = row;
+            updatesBadge = new Gtk.Label({visible: false, valign: Gtk.Align.CENTER});
+            updatesBadge.add_css_class('launcher-update-count');
+            rowContent.append(updatesBadge);
+        }
+        row.set_child(rowContent);
+        sidebar.append(row);
+    }
+    const pageIds = ['games', 'apps', 'updates', 'troubleshooting', 'preferences'];
+    const splitView = new Adw.NavigationSplitView();
+    const contentPage = new Adw.NavigationPage({title: 'WoW Games'});
+    sidebar.connect('row-selected', (_list, row) => {
+        if (row) {
+            stack.set_visible_child_name(pageIds[row.get_index()]);
+            pageTitle.set_label(pageDefinitions[row.get_index()][1]);
+            contentPage.set_title(pageDefinitions[row.get_index()][1]);
+            splitView.set_show_content(true);
+        }
     });
+    sidebar.connect('row-activated', () => splitView.set_show_content(true));
+    sidebar.select_row(sidebar.get_row_at_index(preview ? 2 : 0));
     const versionFile = Gio.File.new_for_uri(import.meta.url).get_parent().get_parent().get_child('VERSION').get_path();
     const appVersion = readVersion(versionFile);
-    const versionBadge = new Gtk.Label({label: appVersion ?? 'Unversioned',
-        halign: Gtk.Align.END, valign: Gtk.Align.START});
-    versionBadge.add_css_class('launcher-version');
-    versionBadge.set_tooltip_text(appVersion ? `Linux WoW Launcher ${appVersion}` : 'Launcher version is unavailable');
-    const wineSection = preferencesGroup('Wine / Proton', 'Manage the shared Windows session used by this launcher.');
+    const makeVersionBadge = () => {
+        const label = new Gtk.Label({label: appVersion ?? 'Unversioned',
+            halign: Gtk.Align.END, valign: Gtk.Align.START});
+        label.add_css_class('launcher-version');
+        label.set_tooltip_text(appVersion ? `Linux WoW Launcher ${appVersion}` : 'Launcher version is unavailable');
+        return label;
+    };
+    const versionBadge = makeVersionBadge();
+    const updatesSection = preferencesGroup('Updates', 'Status of launcher, Proton, UMU, and NVIDIA driver checks.');
     const badgeSpace = new Gtk.Box();
     const badgeSize = new Gtk.SizeGroup({mode: Gtk.SizeGroupMode.HORIZONTAL});
     badgeSize.add_widget(versionBadge);
     badgeSize.add_widget(badgeSpace);
-    wineSection.heading.append(badgeSpace);
-    const wineOverlay = new Gtk.Overlay({child: wineSection.group});
-    wineOverlay.add_overlay(versionBadge);
+    updatesSection.heading.append(new Gtk.Button({label: 'Check for updates', action_name: 'app.check-updates', valign: Gtk.Align.CENTER}));
+    updatesSection.heading.append(badgeSpace);
+    const updatesOverlay = new Gtk.Overlay({child: updatesSection.group});
+    updatesOverlay.add_overlay(versionBadge);
+    for (const [kind, title] of [['launcher', 'Linux WoW Launcher'], ['proton', 'Proton-CachyOS'],
+        ['umu', 'UMU'], ['driver', 'NVIDIA drivers']]) {
+        const row = actionRow(title, 'Not checked yet.', 'software-update-available-symbolic');
+        updateStatusLabels[kind] = row.labels.get_last_child();
+        const details = new Gtk.Button({icon_name: 'dialog-information-symbolic', tooltip_text: `View ${title} update details`});
+        details.update_property([Gtk.AccessibleProperty.LABEL], [`View ${title} update details`]);
+        details.connect('clicked', () => showUpdateDetails(kind));
+        row.actions.append(details);
+        updatesSection.list.append(row.row);
+    }
+    launcherNotice = updateNotice(updateLauncher, 'launcher');
+    protonNotice = updateNotice(updateProton, 'proton');
+    umuNotice = updateNotice(updateUmu, 'umu');
+    driverNotice = updateNotice(updateDriver, 'driver');
+    launcherUpdateButton = launcherNotice.action;
+    protonUpdateButton = protonNotice.action;
+    umuUpdateButton = umuNotice.action;
+    driverUpdateButton = driverNotice.action;
+    for (const notice of [launcherNotice, protonNotice, umuNotice, driverNotice]) {
+        updatesSection.group.append(notice.bar);
+        interactiveAreas.push(notice.bar);
+    }
+    pages.updates.content.append(updatesOverlay);
+    const wineSection = preferencesGroup('Wine / Proton', 'Manage the shared Windows session used by this launcher.');
+    wineSection.heading.append(makeVersionBadge());
     const wineRow = actionRow('Force stop Windows apps', 'Stop Battle.net, games, and Windows companions in this prefix.',
         'media-playback-stop-symbolic');
     const wineStopButton = button('Force Stop All', stopWineAction);
     wineStopButton.add_css_class('destructive-action');
     wineRow.actions.append(wineStopButton);
     wineSection.list.append(wineRow.row);
-    box.append(wineOverlay);
+    pages.troubleshooting.content.append(wineSection.group);
     const battleNetSection = preferencesGroup('Battle.net', 'Install and manage Blizzard games with Proton-CachyOS.');
+    battleNetSection.heading.append(makeVersionBadge());
     const {row: battleNetRow, actions: battleNetActions} = actionRow('Battle.net Launcher',
         'Sign in, install games, and manage updates.', 'applications-internet-symbolic', 'battlenet');
     battleNetButton = button('Install', battleNetAction);
@@ -1693,7 +1833,7 @@ app.connect('activate', () => {
     const battleNetMenu = menuButton(menuModels.battleNet, 'Battle.net actions');
     battleNetActions.append(battleNetMenu);
     battleNetSection.list.append(battleNetRow);
-    box.append(battleNetSection.group);
+    pages.games.content.append(battleNetSection.group);
     const gameSection = preferencesGroup('World of Warcraft', 'Launch a client, or find an existing installation.');
     const gameFrame = gameSection.group;
     const gameBox = gameSection.list;
@@ -1739,8 +1879,9 @@ app.connect('activate', () => {
     testClientsRow.actions.append(testClientsSwitch);
     gameBox.append(testClientsRow.row);
     gameBox.append(variantRow('test', 'PTR / Beta', menuModels.variants.test));
-    box.append(gameFrame);
+    pages.games.content.append(gameFrame);
     const externalSection = preferencesGroup('External Apps', 'Addons and companion tools for your WoW installation.');
+    externalSection.heading.append(makeVersionBadge());
     const externalApps = externalSection.group;
     const externalBox = externalSection.list;
     const {row: curseforgeRow, labels: curseforgeLabels, actions: curseforgeActions} =
@@ -1814,12 +1955,15 @@ app.connect('activate', () => {
     controls.push(companionsSwitch);
     companions.actions.append(companionsSwitch);
     externalBox.append(companions.row);
-    box.append(externalApps);
+    pages.apps.content.append(externalApps);
     const troubleshooting = preferencesGroup('Troubleshooting', 'Repair common launcher and driver problems.');
     const diagnosticsRow = actionRow('Report a bug', 'Save recent logs to Downloads and open the GitHub bug-report form.',
         'dialog-error-symbolic');
     diagnosticsRow.actions.append(button('Report bug', reportBug));
     troubleshooting.list.append(diagnosticsRow.row);
+    const iconsRow = actionRow('Recreate desktop icons', 'Refresh application and game shortcuts.', 'view-refresh-symbolic');
+    iconsRow.actions.append(new Gtk.Button({label: 'Recreate', action_name: 'app.recreate-shortcuts', valign: Gtk.Align.CENTER}));
+    troubleshooting.list.append(iconsRow.row);
     const resetRow = actionRow('Reset Battle.net', 'Clear Battle.net state and settings without removing games.', 'edit-clear-symbolic');
     resetBattleNetButton = button('Reset', resetBattleNetAction);
     resetRow.actions.append(resetBattleNetButton);
@@ -1830,8 +1974,9 @@ app.connect('activate', () => {
         nvidiaRow.actions.append(repairNvidiaButton);
         troubleshooting.list.append(nvidiaRow.row);
     }
-    box.append(troubleshooting.group);
-    const applicationSettings = preferencesGroup('Application', 'Optional background behavior.');
+    pages.troubleshooting.content.append(troubleshooting.group);
+    const applicationSettings = preferencesGroup('Preferences', 'Optional application behavior.');
+    applicationSettings.heading.append(makeVersionBadge());
     const trayRow = actionRow('Keep running in the tray',
         'Closing the window keeps the launcher running when a tray host is available.', 'preferences-system-symbolic');
     const traySwitch = new Gtk.Switch({active: launcher.settings.trayEnabled === true, valign: Gtk.Align.CENTER});
@@ -1861,38 +2006,46 @@ app.connect('activate', () => {
     controls.push(traySwitch);
     trayRow.actions.append(traySwitch);
     applicationSettings.list.append(trayRow.row);
-    box.append(applicationSettings.group);
-    launcherNotice = updateNotice(updateLauncher, 'launcher');
-    launcherUpdateButton = launcherNotice.action;
-    box.append(launcherNotice.bar);
-    protonNotice = updateNotice(updateProton, 'proton');
-    umuNotice = updateNotice(updateUmu, 'umu');
-    driverNotice = updateNotice(updateDriver, 'driver');
-    protonUpdateButton = protonNotice.action;
-    umuUpdateButton = umuNotice.action;
-    driverUpdateButton = driverNotice.action;
-    box.append(protonNotice.bar);
-    box.append(umuNotice.bar);
-    box.append(driverNotice.bar);
-    interactiveAreas.push(launcherNotice.bar, protonNotice.bar, umuNotice.bar, driverNotice.bar);
+    pages.preferences.content.append(applicationSettings.group);
+    pages.preferences.content.append(new Gtk.Box({vexpand: true}));
+    const uninstallRow = actionRow('Uninstall Linux WoW Launcher',
+        'Remove the launcher and optionally its managed data.', 'user-trash-symbolic');
+    const uninstallButton = new Gtk.Button({label: 'Uninstall', action_name: 'app.uninstall', valign: Gtk.Align.CENTER});
+    uninstallButton.add_css_class('destructive-action');
+    uninstallRow.actions.append(uninstallButton);
+    const uninstallList = new Gtk.ListBox({selection_mode: Gtk.SelectionMode.NONE});
+    uninstallList.add_css_class('launcher-card');
+    uninstallList.append(uninstallRow.row);
+    interactiveAreas.push(uninstallList);
+    pages.preferences.content.append(uninstallList);
     status = new Gtk.Label({
         label: preview ? 'Notification preview only. No downloads or system changes. Recheck from the application menu to repeat the toasts.' :
             'Ready. Install Battle.net to get started. Downloads happen only when requested.',
         xalign: 0, wrap: true, selectable: true,
     });
-    progress = new Gtk.ProgressBar({hexpand: true, opacity: 0, pulse_step: 0.1});
+    status.set_hexpand(true);
+    progress = new Gtk.ProgressBar({width_request: 120, valign: Gtk.Align.CENTER, opacity: 0, pulse_step: 0.1});
     progress.update_property([Gtk.AccessibleProperty.LABEL], ['Operation in progress; duration unknown']);
-    const footer = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing: 8});
+    const footer = new Gtk.Box({spacing: 12});
     footer.add_css_class('launcher-status');
     footer.append(status);
     footer.append(progress);
-    const scroll = new Gtk.ScrolledWindow({hscrollbar_policy: Gtk.PolicyType.NEVER,
-        vscrollbar_policy: Gtk.PolicyType.AUTOMATIC, vexpand: true});
-    scroll.set_child(box);
-    const layout = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL});
-    layout.append(scroll);
-    layout.append(footer);
-    window.set_child(layout);
+    const sidebarToolbar = new Adw.ToolbarView();
+    sidebarToolbar.add_top_bar(header);
+    sidebarToolbar.set_content(new Gtk.ScrolledWindow({hscrollbar_policy: Gtk.PolicyType.NEVER, child: sidebar}));
+    const contentToolbar = new Adw.ToolbarView();
+    contentToolbar.add_top_bar(contentHeader);
+    const contentLayout = new Gtk.Box({orientation: Gtk.Orientation.VERTICAL});
+    contentLayout.append(stack);
+    contentLayout.append(footer);
+    contentToolbar.set_content(contentLayout);
+    splitView.set_sidebar(new Adw.NavigationPage({title: 'Linux WoW Launcher', child: sidebarToolbar}));
+    contentPage.set_child(contentToolbar);
+    splitView.set_content(contentPage);
+    const breakpoint = Adw.Breakpoint.new(Adw.BreakpointCondition.parse('max-width: 550sp'));
+    breakpoint.add_setter(splitView, 'collapsed', true);
+    window.add_breakpoint(breakpoint);
+    window.set_content(splitView);
     window.connect('close-request', () => {
         if (tray?.ready) {
             window.set_visible(false);
@@ -1932,19 +2085,26 @@ app.connect('activate', () => {
         GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
             if (!window.get_visible())
                 throw new Error('GTK window did not open.');
-            const adjustment = scroll.get_vadjustment();
+            const activePage = pages[stack.get_visible_child_name()];
+            const adjustment = activePage.scroll.get_vadjustment();
             const monitor = window.get_display().get_monitor_at_surface(window.get_surface());
-            const [, naturalHeight] = box.measure(Gtk.Orientation.VERTICAL, scroll.get_width());
+            const [, naturalHeight] = activePage.content.measure(Gtk.Orientation.VERTICAL, activePage.scroll.get_width());
             print(`Window sizing: width=${window.get_width()}, content=${naturalHeight}, viewport=${adjustment.get_page_size()}, total=${adjustment.get_upper()}, monitor=${monitor?.get_geometry().height ?? 0}`);
             if (!window.get_resizable() || header.get_decoration_layout() !== withoutMaximize(gtkSettings.gtk_decoration_layout) ||
+                contentHeader.get_decoration_layout() !== header.get_decoration_layout() ||
                 withoutMaximize('close,maximize:minimize,maximize') !== 'close:minimize')
                 throw new Error('The window must remain resizable without a maximize button on either side.');
+            if (window.get_content() !== splitView || splitView.get_sidebar().get_child() !== sidebarToolbar ||
+                splitView.get_content() !== contentPage || contentPage.get_child() !== contentToolbar ||
+                header.get_title_widget().get_label() !== 'Linux WoW Launcher')
+                throw new Error('The window must use the Settings-style split view and header bars.');
             if (versionBadge.get_label() !== (appVersion ?? 'Unversioned') ||
-                versionBadge.get_parent() !== wineOverlay || box.get_first_child() !== wineOverlay ||
-                wineOverlay.get_measure_overlay(versionBadge) || versionBadge.get_halign() !== Gtk.Align.END ||
+                versionBadge.get_parent() !== updatesOverlay || pages.updates.content.get_first_child() !== updatesOverlay ||
+                updatesOverlay.get_measure_overlay(versionBadge) || versionBadge.get_halign() !== Gtk.Align.END ||
                 versionBadge.get_valign() !== Gtk.Align.START ||
-                wineOverlay.get_height() !== wineSection.group.get_height() ||
-                badgeSpace.get_width() < versionBadge.get_width())
+                (stack.get_visible_child_name() === 'updates' &&
+                (updatesOverlay.get_height() !== updatesSection.group.get_height() ||
+                badgeSpace.get_width() < versionBadge.get_width())))
                 throw new Error('The version badge must float at the top right without shifting or overlapping the content.');
             if (externalSection.heading.get_first_child().get_first_child().get_label() !== 'External Apps' ||
                 externalBox.get_first_child() !== curseforgeRow || curseforgeRow.get_next_sibling() !== archonRow)
@@ -1953,10 +2113,35 @@ app.connect('activate', () => {
                 !resetBattleNetButton.is_ancestor(troubleshooting.list) ||
                 (launcher.distro()?.id === 'ubuntu' && !repairNvidiaButton?.is_ancestor(troubleshooting.list)))
                 throw new Error('Troubleshooting must include Battle.net reset and Ubuntu NVIDIA repair.');
-            if (wineOverlay.get_next_sibling() !== battleNetSection.group ||
+            if (pages.troubleshooting.content.get_first_child() !== wineSection.group ||
+                wineSection.group.get_next_sibling() !== troubleshooting.group ||
+                pages.games.content.get_first_child() !== battleNetSection.group ||
+                pages.apps.content.get_first_child() !== externalSection.group ||
+                pages.preferences.content.get_first_child() !== applicationSettings.group ||
                 !wineStopButton.is_ancestor(wineSection.list) || !diagnosticsRow.row.is_ancestor(troubleshooting.list))
-                throw new Error('Wine force stop must be above Battle.net and bug reporting must be in Troubleshooting.');
-            for (const section of [wineSection, battleNetSection, gameSection, externalSection, troubleshooting]) {
+                throw new Error('Sections must appear on their requested sidebar pages.');
+            if (!iconsRow.row.is_ancestor(troubleshooting.list) ||
+                pages.preferences.content.get_last_child() !== uninstallList || !uninstallRow.row.is_ancestor(uninstallList))
+                throw new Error('Troubleshooting must offer icon recreation and Preferences must end with Uninstall.');
+            for (const [index, id] of pageIds.entries()) {
+                sidebar.select_row(sidebar.get_row_at_index(index));
+                if (stack.get_visible_child_name() !== id || pageTitle.get_label() !== pageDefinitions[index][1] ||
+                    contentPage.get_title() !== pageDefinitions[index][1])
+                    throw new Error(`Sidebar must select the ${id} page.`);
+            }
+            splitView.set_collapsed(true);
+            splitView.set_show_content(false);
+            sidebar.emit('row-activated', sidebar.get_selected_row());
+            if (!splitView.get_show_content())
+                throw new Error('The selected sidebar page must reopen when the split view is collapsed.');
+            splitView.set_collapsed(false);
+            sidebar.select_row(sidebar.get_row_at_index(preview ? 2 : 0));
+            if ([launcherNotice, protonNotice, umuNotice, driverNotice].some(notice => !notice.bar.is_ancestor(updatesSection.group)) ||
+                Object.keys(updateStatusLabels).length !== 4)
+                throw new Error('The Updates section must contain all update notices and statuses.');
+            if (!preview && Object.values(updateStatusLabels).some(label => label.get_label() !== 'Not checked yet.'))
+                throw new Error('All update statuses must show when they have not been checked.');
+            for (const section of [updatesSection, wineSection, battleNetSection, gameSection, externalSection, troubleshooting]) {
                 if (section.list.get_selection_mode() !== Gtk.SelectionMode.NONE ||
                     !section.list.get_show_separators() || section.list.get_row_at_index(0).get_activatable())
                     throw new Error('Preferences lists must separate rows and leave keyboard focus to their controls.');
@@ -1983,14 +2168,15 @@ app.connect('activate', () => {
                 }
                 return actions;
             };
-            for (const [widget, expected, parent] of [
-                [battleNetMenu, ['install-battlenet', 'launch-battlenet', 'reset-battlenet', 'reinstall-battlenet'], battleNetRow],
-                [gameMenus.wow, ['direct-wow', 'select-wow', 'backup-wow', 'restore-wow', 'delete-wow'], gameRows.wow],
-                [gameMenus.forever, ['direct-forever', 'select-forever', 'backup-forever', 'restore-forever', 'delete-forever'], gameRows.forever],
-                [curseforgeMenu, ['install-curseforge', 'launch-curseforge', 'reinstall-curseforge', 'uninstall-curseforge', 'locate-curseforge'], curseforgeRow],
-                [archonMenu, ['install-archon', 'launch-archon', 'reinstall-archon', 'uninstall-archon'], archonRow],
-                [applicationMenu, ['recreate-shortcuts', 'check-updates', 'show-update-details', 'uninstall'], header],
+            for (const [widget, expected, parent, page] of [
+                [battleNetMenu, ['install-battlenet', 'launch-battlenet', 'reset-battlenet', 'reinstall-battlenet'], battleNetRow, 0],
+                [gameMenus.wow, ['direct-wow', 'select-wow', 'backup-wow', 'restore-wow', 'delete-wow'], gameRows.wow, 0],
+                [gameMenus.forever, ['direct-forever', 'select-forever', 'backup-forever', 'restore-forever', 'delete-forever'], gameRows.forever, 0],
+                [curseforgeMenu, ['install-curseforge', 'launch-curseforge', 'reinstall-curseforge', 'uninstall-curseforge', 'locate-curseforge'], curseforgeRow, 1],
+                [archonMenu, ['install-archon', 'launch-archon', 'reinstall-archon', 'uninstall-archon'], archonRow, 1],
+                [applicationMenu, ['recreate-shortcuts', 'check-updates', 'show-update-details', 'uninstall'], header, 0],
             ]) {
+                sidebar.select_row(sidebar.get_row_at_index(page));
                 if (!widget.is_ancestor(parent) ||
                     menuActions(widget.get_menu_model()).join() !== expected.map(name => `app.${name}`).join())
                     throw new Error(`${widget.get_tooltip_text()} has incorrect actions or placement.`);
@@ -2178,13 +2364,16 @@ app.connect('activate', () => {
                 refresh();
                 const fixture = notificationPreview('proton');
                 showProtonCheck(fixture.proton);
-                if (!protonNotice.bar.get_revealed())
+                if (!protonNotice.bar.get_revealed() || !updateStatusLabels.proton.get_label().includes('Update available') ||
+                    !updatesBadge.get_visible() || updatesBadge.get_label() !== '1' || !updatesSidebarRow.has_css_class('updates-pending'))
                     throw new Error('Proton update notice did not appear.');
                 protonNotice.bar.emit('response', Gtk.ResponseType.CLOSE);
-                if (protonNotice.bar.get_visible())
-                    throw new Error('Update notice did not dismiss.');
+                if (protonNotice.bar.get_visible() || !updateStatusLabels.proton.get_label().includes('Update available') ||
+                    !updatesBadge.get_visible() || updatesBadge.get_label() !== '1')
+                    throw new Error('Dismissing an update notice must preserve its status.');
                 showProtonCheck({...fixture.proton, updateAvailable: false});
-                if (protonNotice.bar.get_visible())
+                if (protonNotice.bar.get_visible() || !updateStatusLabels.proton.get_label().includes('Up to date') ||
+                    updatesBadge.get_visible())
                     throw new Error('Up-to-date Proton should not show an update notice.');
                 app.lookup_action('uninstall').activate(null);
                 const windows = Gtk.Window.get_toplevels();
@@ -2194,12 +2383,32 @@ app.connect('activate', () => {
                     throw new Error('Uninstall confirmation did not open.');
                 uninstallDialog.response(Gtk.ResponseType.CANCEL);
             } else {
+                const expectedCount = [preview.launcher?.updateAvailable, preview.proton?.updateAvailable,
+                    preview.umu?.updateAvailable,
+                    Boolean(preview.driver?.updates?.length || preview.driver?.plan?.onlyUpgrade === false)]
+                    .filter(Boolean).length;
+                if (updatesBadge.get_visible() !== (expectedCount > 0) ||
+                    (expectedCount > 0 && updatesBadge.get_label() !== String(expectedCount)) ||
+                    updatesSidebarRow.has_css_class('updates-pending') !== (expectedCount > 0))
+                    throw new Error('The Updates badge must count pending update categories, not errors or packages.');
                 if (launcherNotice.bar.get_visible() !== Boolean(preview.launcherError || preview.launcher?.updateAvailable))
                     throw new Error('Unexpected launcher preview notice visibility.');
                 if (protonNotice.bar.get_visible() !== Boolean(preview.protonError || preview.proton.updateAvailable))
                     throw new Error('Unexpected Proton preview notice visibility.');
                 if (umuNotice.bar.get_visible() !== Boolean(preview.umuError || preview.umu.updateAvailable))
                     throw new Error('Unexpected UMU preview notice visibility.');
+                if (preview.launcherError && !updateStatusLabels.launcher.get_label().includes('failed') ||
+                    !preview.launcherError && !updateStatusLabels.launcher.get_label().includes(preview.launcher.updateAvailable ? 'Update available' : 'Up to date'))
+                    throw new Error('Launcher status must reflect update check results.');
+                for (const [kind, result, error] of [['proton', preview.proton, preview.protonError],
+                    ['umu', preview.umu, preview.umuError], ['driver', preview.driver, preview.driverError]]) {
+                    const status = updateStatusLabels[kind].get_label();
+                    if (error ? !status.includes('failed') :
+                        kind === 'driver' ? !status || status === 'Not checked yet.' :
+                            result.message ? status !== result.message :
+                                !status.includes(result.updateAvailable ? 'available' : 'Up to date'))
+                        throw new Error(`${kind} status must reflect its update check result.`);
+                }
                 if (launcherUpdateButton.get_sensitive() || driverUpdateButton.get_sensitive() || protonUpdateButton.get_sensitive() || umuUpdateButton.get_sensitive())
                     throw new Error('Preview update actions must be disabled.');
                 if (variantGroups.some(group => group.button.get_sensitive()) || curseforgeLaunchButton.get_sensitive() ||
