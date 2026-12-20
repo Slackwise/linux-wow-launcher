@@ -472,8 +472,9 @@ bash install.sh --from-source="$PWD"
 The smoke test opens the real GTK window and exits automatically. CI uses Xvfb
 for a headless display. It does not download or run proprietary Windows apps.
 The workflow validates and uploads `linux-wow-launcher.tar.gz`, `SHA256SUMS`,
-and `install.sh` on pushes to `dev` and PRs. A matching `v<number>` tag
-publishes a GitHub release. The archive contains interpreted source and an
+and `install.sh` only on numbered version-tag pushes such as `v1` or `v12`,
+then publishes a GitHub release. Branch pushes and PRs do not run Actions.
+The archive contains interpreted source and an
 SVG; there is no application build step.
 
 The tracked `VERSION` file contains the release tag (for example `v1`), also
