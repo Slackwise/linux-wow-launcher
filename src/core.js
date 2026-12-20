@@ -9,6 +9,7 @@ import {WindowsDrives} from './windows-drives.js';
 import {decodeWindowsIcon, extractWindowsIcon} from './windows-icons.js';
 import {GameProcesses, identity as fileIdentity} from './game-processes.js';
 import {mergeBattleNetProductDatabases} from './battlenet-registration.js';
+import {readLog, launchLogFile} from './diagnostics.js';
 
 export const APP_ID = 'io.github.Slackwise.LinuxWoWLauncher';
 export const ROOT = GLib.build_filenamev([GLib.get_user_data_dir(), 'linux-wow-launcher']);
@@ -207,16 +208,26 @@ export function stripBattleNetRegistry(contents) {
     }).join('');
 }
 
-export function startProcess(argv, {cwd, env = {}, inheritOutput = false} = {}) {
+const processLogs = new WeakMap();
+
+export function startProcess(argv, {cwd, env = {}, inheritOutput = false, logFile} = {}) {
     const launcher = new Gio.SubprocessLauncher({
-        flags: inheritOutput ? Gio.SubprocessFlags.NONE :
+        flags: logFile ? Gio.SubprocessFlags.STDERR_MERGE : inheritOutput ? Gio.SubprocessFlags.NONE :
             Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE,
     });
+    if (logFile) {
+        const file = Gio.File.new_for_path(logFile).create(Gio.FileCreateFlags.PRIVATE, null);
+        file.close(null);
+        launcher.set_stdout_file_path(logFile);
+    }
     if (cwd)
         launcher.set_cwd(cwd);
     for (const [key, value] of Object.entries(env))
         launcher.setenv(key, value, true);
-    return launcher.spawnv(argv);
+    const process = launcher.spawnv(argv);
+    if (logFile)
+        processLogs.set(process, logFile);
+    return process;
 }
 
 export function processResult(process) {
@@ -224,7 +235,9 @@ export function processResult(process) {
         process.communicate_utf8_async(null, null, (source, result) => {
             try {
                 const [, output] = source.communicate_utf8_finish(result);
-                resolve({output, code: source.get_if_exited() ? source.get_exit_status() : -1});
+                const logfile = processLogs.get(source);
+                resolve({output: logfile ? readLog(logfile, 8192) : output,
+                    code: source.get_if_exited() ? source.get_exit_status() : -1});
             } catch (error) {
                 reject(error);
             }
@@ -595,6 +608,7 @@ export class Launcher {
         return {
             argv: [...umu, executable, ...args],
             options: {
+                logFile: launchLogFile(),
                 cwd: GLib.path_get_dirname(executable),
                 env: {WINEPREFIX: this.prefix, PROTONPATH: this.proton.directory, PROTON_VERB: 'run', GAMEID: 'umu-default', STORE: 'none'},
             },
@@ -710,6 +724,16 @@ export class Launcher {
             processes, argv => this.run(argv), this.battleNetProcessRoots());
         this.report(stopped ? 'Battle.net and its Agent were force stopped.' :
             'Battle.net already exited or changed; no processes were stopped.');
+    }
+
+    async stopWine() {
+        if (!directory(this.prefix))
+            throw new Error('The launcher Wine prefix is not installed.');
+        const server = this.proton.directory && path(this.proton.directory, 'files', 'bin', 'wineserver');
+        if (!server || !exists(server))
+            throw new Error('The installed Proton Wine server was not found. Install Proton first.');
+        await this.run([server, '-k'], {env: {WINEPREFIX: this.prefix}});
+        this.report('The shared Wine/Proton session was force stopped. Unrelated prefixes and native Linux apps were not stopped.');
     }
 
     runningGames() {

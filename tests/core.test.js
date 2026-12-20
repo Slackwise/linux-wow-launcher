@@ -10,6 +10,7 @@ const {Launcher, ROOT, APP_ID, exists, installLauncherDesktop, selectAsset, desk
 const {distroById} = await import('../src/distros/index.js');
 const {CurseForge} = await import('../src/curseforge.js');
 const {decodeWindowsIcon, extractWindowsIcon} = await import('../src/windows-icons.js');
+const {appendLauncherLog, exportDiagnostics, readLog, logDirectory} = await import('../src/diagnostics.js');
 const {missingRuntimePackages, validateAptRuntimePlan} = await import('../src/battlenet-runtime.js');
 const {GameProcesses} = await import('../src/game-processes.js');
 const {mergeBattleNetProductDatabases} = await import('../src/battlenet-registration.js');
@@ -947,6 +948,43 @@ await Promise.resolve().then(async () => {
     assert(prepared.options.env.WINEPREFIX === backend.prefix &&
         prepared.options.env.PROTONPATH === proton && prepared.options.env.PROTON_VERB === 'run',
     'UMU must use the managed prefix and chosen Proton without waiting for other prefix applications to exit');
+    const logFile = prepared.options.logFile;
+    const {startProcess, finishProcess} = await import('../src/core.js');
+    await finishProcess(startProcess(['/bin/sh', '-c', 'printf "stdout fixture\\n"; printf "stderr fixture\\n" >&2'],
+        {logFile}));
+    assert(readLog(logFile).includes('stdout fixture') && readLog(logFile).includes('stderr fixture'),
+        'Launch logs must persist both stdout and stderr');
+    await rejects(() => finishProcess(startProcess(['/bin/sh', '-c', 'echo crash-fixture; exit 3'],
+        {logFile: `${logDirectory()}/failed.log`})), 'crash-fixture');
+    assert(readLog(logFile, 8).startsWith('[Earlier log output omitted]'), 'Log reads must be bounded');
+    const stop = new Launcher();
+    stop.prefix = `${temporary}/stop-prefix`;
+    stop.proton = {directory: proton};
+    GLib.mkdir_with_parents(stop.prefix, 0o700);
+    file(`${proton}/files/bin/wineserver`, 'fixture');
+    let stopCommand;
+    stop.run = async (argv, options) => { stopCommand = {argv, options}; };
+    await stop.stopWine();
+    assert(stopCommand.argv.join('|') === `${proton}/files/bin/wineserver|-k` &&
+        stopCommand.options.env.WINEPREFIX === stop.prefix,
+    'Force stop must use the selected Proton server scoped to the launcher prefix');
+    stop.proton = {};
+    await rejects(() => stop.stopWine(), 'not found');
+    const downloads = `${temporary}/Downloads`;
+    file(`${temporary}/config/user-dirs.dirs`, `XDG_DOWNLOAD_DIR="${downloads}"\n`);
+    GLib.reload_user_special_dirs_cache();
+    appendLauncherLog(`fixture-error ${GLib.get_home_dir()}/private-path password=secret-fixture`);
+    const diagnostics = new Launcher();
+    diagnostics.prefix = `${temporary}/diagnostic-prefix`;
+    file(`${diagnostics.prefix}/drive_c/users/steamuser/AppData/Roaming/Archon App/logs/main.log`, 'archon-crash-fixture');
+    const exported = await exportDiagnostics(diagnostics);
+    const reportText = readLog(exported.filename, 2 * 1024 * 1024);
+    assert(exported.downloads === downloads && exported.filename.startsWith(`${downloads}/`) &&
+        reportText.includes('fixture-error') && reportText.includes('archon-crash-fixture') &&
+        !reportText.includes('secret-fixture') && !reportText.includes(GLib.get_home_dir()),
+    'Diagnostics must export recent application logs to Downloads and redact home paths and obvious credentials');
+    assert((Gio.File.new_for_path(exported.filename).query_info('unix::mode', Gio.FileQueryInfoFlags.NONE, null)
+        .get_attribute_uint32('unix::mode') & 0o077) === 0, 'Diagnostic reports must be private');
     const gameLaunch = new Launcher();
     gameLaunch.battleNetExe = () => battle;
     gameLaunch.configureArchon = () => {};

@@ -8,6 +8,7 @@ import {notificationPreview, publishUpdateNotifications} from './notifications.j
 import {runUpdateChecks, UpdateSchedule} from './update-schedule.js';
 import {Tray} from './tray.js';
 import {readVersion} from './self-update.js';
+import {appendLauncherLog, exportDiagnostics, launchLogFile} from './diagnostics.js';
 
 const args = ARGV;
 const smokeTest = args.includes('--smoke-test');
@@ -87,6 +88,13 @@ let quitting = false;
 
 function report(message) {
     print(message);
+    if (!preview && !smokeTest) {
+        try {
+            appendLauncherLog(message);
+        } catch (error) {
+            printerr(`Could not save launcher log: ${error.message}`);
+        }
+    }
     if (status) {
         status.set_label(message);
         statusRevision++;
@@ -96,6 +104,13 @@ function report(message) {
 function reportBackground(message) {
     if (busy || checkingUpdates) {
         print(message);
+        if (!preview && !smokeTest) {
+            try {
+                appendLauncherLog(message);
+            } catch (error) {
+                printerr(`Could not save launcher log: ${error.message}`);
+            }
+        }
         pendingBackgroundMessages.push(message);
     } else {
         report(message);
@@ -744,6 +759,7 @@ async function perform(operation, label = 'Working') {
 }
 
 function spawnManaged(label, {argv, options}, notifyOnExit = true) {
+    options = {...options, logFile: options?.logFile ?? launchLogFile()};
     if (!window) {
         const process = startProcess(argv, {...options, inheritOutput: true});
         return new Promise((resolve, reject) => {
@@ -883,6 +899,38 @@ async function stopBattleNetAction() {
     else
         report('Force stop cancelled. No processes were stopped.');
     checkRunningGames();
+}
+
+async function stopWineAction() {
+    if (await confirm('Force stop all Wine/Proton apps?',
+        'This terminates the shared Wine session used by this launcher, including Battle.net, WoW, Archon, and Windows CurseForge. Unsaved progress may be lost and updates may be interrupted. Unrelated Wine prefixes and native Linux apps are not stopped.', 'Force Stop'))
+        await launcher.stopWine();
+    else
+        report('Force stop cancelled. No processes were stopped.');
+    checkRunningGames();
+}
+
+function openUri(uri) {
+    return new Promise((resolve, reject) => {
+        Gio.AppInfo.launch_default_for_uri_async(uri, window.get_display().get_app_launch_context(), null, (_source, result) => {
+            try {
+                Gio.AppInfo.launch_default_for_uri_finish(result);
+                resolve();
+            } catch (error) {
+                reject(error);
+            }
+        });
+    });
+}
+
+async function reportBug() {
+    if (!await confirm('Save a diagnostic report?',
+        'Save recent launcher and application logs to Downloads, then open the folder and GitHub bug-report form. Review the report for private information before attaching it manually. GitHub requires an account. Nothing is uploaded automatically.', 'Save report'))
+        return;
+    const {filename, downloads} = await exportDiagnostics(launcher);
+    report(`Saved diagnostic report: ${filename}. Review it and attach it to the GitHub issue. Reproduce the problem first if launch logs are missing.`);
+    await openUri(Gio.File.new_for_path(downloads).get_uri());
+    await openUri('https://github.com/Slackwise/linux-wow-launcher/issues/new?template=bug_report.md');
 }
 
 async function stopCompanionAction(kind, label) {
@@ -1469,7 +1517,7 @@ function buttonLabel(widget) {
 function setButtonLabel(widget, label) {
     const {image, text} = buttonContents.get(widget);
     const icon = label === 'Launch' ? 'media-playback-start-symbolic' :
-        label === 'Force Stop' ? 'media-playback-stop-symbolic' :
+        label === 'Force Stop' || label === 'Force Stop All' ? 'media-playback-stop-symbolic' :
         label === 'Reset' ? 'edit-clear-symbolic' :
         label === 'Repair' ? 'preferences-system-symbolic' :
         label === 'Update' ? 'software-update-available-symbolic' :
@@ -1622,14 +1670,22 @@ app.connect('activate', () => {
         halign: Gtk.Align.END, valign: Gtk.Align.START});
     versionBadge.add_css_class('launcher-version');
     versionBadge.set_tooltip_text(appVersion ? `Linux WoW Launcher ${appVersion}` : 'Launcher version is unavailable');
-    const battleNetSection = preferencesGroup('Battle.net', 'Install and manage Blizzard games with Proton-CachyOS.');
+    const wineSection = preferencesGroup('Wine / Proton', 'Manage the shared Windows session used by this launcher.');
     const badgeSpace = new Gtk.Box();
     const badgeSize = new Gtk.SizeGroup({mode: Gtk.SizeGroupMode.HORIZONTAL});
     badgeSize.add_widget(versionBadge);
     badgeSize.add_widget(badgeSpace);
-    battleNetSection.heading.append(badgeSpace);
-    const battleNetOverlay = new Gtk.Overlay({child: battleNetSection.group});
-    battleNetOverlay.add_overlay(versionBadge);
+    wineSection.heading.append(badgeSpace);
+    const wineOverlay = new Gtk.Overlay({child: wineSection.group});
+    wineOverlay.add_overlay(versionBadge);
+    const wineRow = actionRow('Force stop Windows apps', 'Stop Battle.net, games, and Windows companions in this prefix.',
+        'media-playback-stop-symbolic');
+    const wineStopButton = button('Force Stop All', stopWineAction);
+    wineStopButton.add_css_class('destructive-action');
+    wineRow.actions.append(wineStopButton);
+    wineSection.list.append(wineRow.row);
+    box.append(wineOverlay);
+    const battleNetSection = preferencesGroup('Battle.net', 'Install and manage Blizzard games with Proton-CachyOS.');
     const {row: battleNetRow, actions: battleNetActions} = actionRow('Battle.net Launcher',
         'Sign in, install games, and manage updates.', 'applications-internet-symbolic', 'battlenet');
     battleNetButton = button('Install', battleNetAction);
@@ -1637,7 +1693,7 @@ app.connect('activate', () => {
     const battleNetMenu = menuButton(menuModels.battleNet, 'Battle.net actions');
     battleNetActions.append(battleNetMenu);
     battleNetSection.list.append(battleNetRow);
-    box.append(battleNetOverlay);
+    box.append(battleNetSection.group);
     const gameSection = preferencesGroup('World of Warcraft', 'Launch a client, or find an existing installation.');
     const gameFrame = gameSection.group;
     const gameBox = gameSection.list;
@@ -1760,6 +1816,10 @@ app.connect('activate', () => {
     externalBox.append(companions.row);
     box.append(externalApps);
     const troubleshooting = preferencesGroup('Troubleshooting', 'Repair common launcher and driver problems.');
+    const diagnosticsRow = actionRow('Report a bug', 'Save recent logs to Downloads and open the GitHub bug-report form.',
+        'dialog-error-symbolic');
+    diagnosticsRow.actions.append(button('Report bug', reportBug));
+    troubleshooting.list.append(diagnosticsRow.row);
     const resetRow = actionRow('Reset Battle.net', 'Clear Battle.net state and settings without removing games.', 'edit-clear-symbolic');
     resetBattleNetButton = button('Reset', resetBattleNetAction);
     resetRow.actions.append(resetBattleNetButton);
@@ -1880,10 +1940,10 @@ app.connect('activate', () => {
                 withoutMaximize('close,maximize:minimize,maximize') !== 'close:minimize')
                 throw new Error('The window must remain resizable without a maximize button on either side.');
             if (versionBadge.get_label() !== (appVersion ?? 'Unversioned') ||
-                versionBadge.get_parent() !== battleNetOverlay || box.get_first_child() !== battleNetOverlay ||
-                battleNetOverlay.get_measure_overlay(versionBadge) || versionBadge.get_halign() !== Gtk.Align.END ||
+                versionBadge.get_parent() !== wineOverlay || box.get_first_child() !== wineOverlay ||
+                wineOverlay.get_measure_overlay(versionBadge) || versionBadge.get_halign() !== Gtk.Align.END ||
                 versionBadge.get_valign() !== Gtk.Align.START ||
-                battleNetOverlay.get_height() !== battleNetSection.group.get_height() ||
+                wineOverlay.get_height() !== wineSection.group.get_height() ||
                 badgeSpace.get_width() < versionBadge.get_width())
                 throw new Error('The version badge must float at the top right without shifting or overlapping the content.');
             if (externalSection.heading.get_first_child().get_first_child().get_label() !== 'External Apps' ||
@@ -1893,7 +1953,10 @@ app.connect('activate', () => {
                 !resetBattleNetButton.is_ancestor(troubleshooting.list) ||
                 (launcher.distro()?.id === 'ubuntu' && !repairNvidiaButton?.is_ancestor(troubleshooting.list)))
                 throw new Error('Troubleshooting must include Battle.net reset and Ubuntu NVIDIA repair.');
-            for (const section of [battleNetSection, gameSection, externalSection, troubleshooting]) {
+            if (wineOverlay.get_next_sibling() !== battleNetSection.group ||
+                !wineStopButton.is_ancestor(wineSection.list) || !diagnosticsRow.row.is_ancestor(troubleshooting.list))
+                throw new Error('Wine force stop must be above Battle.net and bug reporting must be in Troubleshooting.');
+            for (const section of [wineSection, battleNetSection, gameSection, externalSection, troubleshooting]) {
                 if (section.list.get_selection_mode() !== Gtk.SelectionMode.NONE ||
                     !section.list.get_show_separators() || section.list.get_row_at_index(0).get_activatable())
                     throw new Error('Preferences lists must separate rows and leave keyboard focus to their controls.');
@@ -2183,6 +2246,26 @@ app.connect('activate', () => {
                 const checkPicker = async () => {
                     try {
                         await idle();
+                        const originalStopWine = launcher.stopWine;
+                        let wineStops = 0;
+                        launcher.stopWine = async () => { wineStops++; };
+                        try {
+                            for (const response of [Gtk.ResponseType.CANCEL, Gtk.ResponseType.ACCEPT]) {
+                                const stopping = stopWineAction();
+                                await idle();
+                                const windows = Gtk.Window.get_toplevels();
+                                const dialog = Array.from({length: windows.get_n_items()}, (_, index) => windows.get_item(index))
+                                    .find(item => item instanceof Gtk.MessageDialog && item.text === 'Force stop all Wine/Proton apps?');
+                                if (!dialog)
+                                    throw new Error('Stopping the shared Wine session must request confirmation.');
+                                dialog.response(response);
+                                await stopping;
+                                if (wineStops !== (response === Gtk.ResponseType.ACCEPT ? 1 : 0))
+                                    throw new Error('The shared Wine session must only stop after acceptance.');
+                            }
+                        } finally {
+                            launcher.stopWine = originalStopWine;
+                        }
                         const originalBattleNetExe = launcher.battleNetExe;
                         const originalInstallBattleNet = launcher.installBattleNet;
                         const originalBattleNetPrepare = launcher.prepareKind;

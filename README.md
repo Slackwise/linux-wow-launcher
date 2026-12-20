@@ -94,6 +94,22 @@ executables and cached locally. Selecting a client,
 installing an app, or choosing **Recreate desktop icons** refreshes them.
 Unavailable artwork uses a symbolic fallback.
 
+**Wine / Proton > Force Stop All**, above Battle.net, terminates the launcher's
+shared Windows session after confirmation. This stops Battle.net, games, Archon
+and Windows CurseForge; unsaved work can be lost and downloads interrupted.
+It does not stop unrelated Wine prefixes or native Linux companions.
+
+Use **Troubleshooting > Report bug** after reproducing a problem. The launcher
+saves a private text report in your Downloads folder, opens that folder, and
+opens the configured GitHub bug-report form. Review the report and attach it
+manually; GitHub requires an account and nothing is uploaded automatically.
+Reports include system/version details, bounded recent launcher/launch logs,
+and available Archon logs, not settings or registry files. Home paths and obvious
+credentials are redacted, but logs may still contain private information.
+New launch output is saved under
+`~/.local/share/linux-wow-launcher/logs/`; earlier crashes cannot be recovered
+unless the application already wrote its own logs.
+
 1. Open **Linux WoW Launcher** from the application menu.
 2. Click **Install** in the **Battle.net** section. The latest stable generic x86_64
    Proton-CachyOS SLR build and portable UMU are downloaded if absent.
