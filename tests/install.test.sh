@@ -64,6 +64,11 @@ STUB
         [[ -f "$fixture/data/linux-wow-launcher/app/src/distros/$distro.js" ]]
     done
     [[ -f "$fixture/data/linux-wow-launcher/app/data/io.github.Slackwise.LinuxWoWLauncher.svg" ]]
+    for icon in umu nvidia; do
+        cmp "$source_dir/data/$icon.svg" "$fixture/data/linux-wow-launcher/app/data/$icon.svg"
+    done
+    cmp "$source_dir/data/proton.png" "$fixture/data/linux-wow-launcher/app/data/proton.png"
+    cmp "$source_dir/data/ATTRIBUTION.txt" "$fixture/data/linux-wow-launcher/app/data/ATTRIBUTION.txt"
     for icon in battlenet wow-retail wow-forever wow-classic; do
         cmp "$source_dir/data/$icon.png" "$fixture/data/linux-wow-launcher/app/data/$icon.png"
     done
@@ -186,6 +191,14 @@ if command -v gjs >/dev/null && gjs -c 'imports.gi.versions.Gtk="4.0"; imports.g
     mkdir -p "$fixture/alternate"
     cp -r "$source_dir/src" "$source_dir/data" "$source_dir/bin" "$source_dir/scripts" \
         "$source_dir/LICENSE" "$source_dir/VERSION" "$fixture/alternate/"
+    rm "$fixture/alternate/data/nvidia.svg"
+    if run_real_installer "$fixture/alternate" >"$fixture/missing-icon.log" 2>&1; then
+        echo "Installer accepted a source missing update artwork." >&2
+        exit 1
+    fi
+    grep -q 'Application source is incomplete: .*data/nvidia.svg' "$fixture/missing-icon.log"
+    cmp "$source_dir/data/nvidia.svg" "$root/app/data/nvidia.svg"
+    cp "$source_dir/data/nvidia.svg" "$fixture/alternate/data/nvidia.svg"
     printf '\n' >> "$fixture/alternate/data/io.github.Slackwise.LinuxWoWLauncher.svg"
     printf '[Desktop Entry]\nType=Application\nIcon=%s\n' "$original_icon" > \
         "$fixture/data/applications/io.github.Slackwise.LinuxWoWLauncher.battlenet.desktop"

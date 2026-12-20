@@ -69,6 +69,7 @@ export class SelfUpdate {
             const source = path(extracted, 'linux-wow-launcher');
             for (const filename of ['src/main.js', 'src/core.js', 'src/diagnostics.js', 'src/distros/index.js',
                 'bin/linux-wow-launcher', 'data/io.github.Slackwise.LinuxWoWLauncher.svg',
+                'data/proton.png', 'data/ATTRIBUTION.txt', 'data/umu.svg', 'data/nvidia.svg',
                 'data/battlenet.png', 'data/archon.png', 'data/wow-retail.png', 'data/wow-forever.png', 'data/wow-classic.png',
                 'LICENSE', 'VERSION']) {
                 if (!exists(path(source, filename)))

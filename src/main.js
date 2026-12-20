@@ -79,11 +79,8 @@ let protonUpdateButton;
 let launcherUpdateButton;
 let umuUpdateButton;
 let driverUpdateButton;
-let protonNotice;
-let launcherNotice;
-let umuNotice;
-let driverNotice;
 const updateStatusLabels = {};
+const updateIndicators = {};
 const pendingUpdates = {launcher: false, proton: false, umu: false, driver: false};
 let updatesBadge;
 let updatesSidebarRow;
@@ -504,11 +501,10 @@ function checkRunningGames() {
     refresh();
 }
 
-function setNotice(notice, text, show, warning = false) {
-    notice.label.set_label(text);
-    notice.bar.set_message_type(warning ? Gtk.MessageType.WARNING : Gtk.MessageType.INFO);
-    notice.bar.set_visible(show);
-    notice.bar.set_revealed(show);
+function setUpdateIndicator(kind, text) {
+    const indicator = updateIndicators[kind];
+    indicator.set_label(text);
+    indicator.set_visible(Boolean(text));
 }
 
 function updatePending(kind, available) {
@@ -532,7 +528,7 @@ function showProtonCheck(check) {
     protonDetails = `Installed: ${check.installedVersion ?? 'none'}\nLatest: ${check.latestVersion}\n${check.updateAvailable ? 'A user-local install/update is available.' : 'Proton-CachyOS is up to date.'}`;
     updateStatusLabels.proton.set_label(check.updateAvailable ?
         `${check.installedVersion ? 'Update' : 'Install'} available: ${check.latestVersion}` : `Up to date: ${check.latestVersion}`);
-    setNotice(protonNotice, `Proton-CachyOS ${check.latestVersion} is available.`, check.updateAvailable);
+    setUpdateIndicator('proton', check.updateAvailable ? (check.installedVersion ? 'Update available' : 'Install available') : '');
     setButtonLabel(protonUpdateButton, check.installedVersion ? 'Update' : 'Install');
     protonUpdateButton.set_visible(check.updateAvailable);
 }
@@ -542,7 +538,7 @@ function showLauncherCheck(check) {
     updatePending('launcher', check.updateAvailable);
     launcherDetails = `Installed: ${check.installedVersion ?? 'unknown (source or older installation)'}\nLatest: ${check.latestVersion}\n${check.updateAvailable ? 'A user-local update is available. Restart after installing.' : 'Linux WoW Launcher is up to date.'}`;
     updateStatusLabels.launcher.set_label(check.updateAvailable ? `Update available: ${check.latestVersion}` : `Up to date: ${check.latestVersion}`);
-    setNotice(launcherNotice, `Linux WoW Launcher ${check.latestVersion} is available.`, check.updateAvailable);
+    setUpdateIndicator('launcher', check.updateAvailable ? 'Update available' : '');
     launcherUpdateButton.set_visible(check.updateAvailable);
 }
 
@@ -551,7 +547,7 @@ function showUmuCheck(check) {
     updatePending('umu', check.updateAvailable);
     umuDetails = check.message ?? `Installed: ${check.installedVersion ?? 'unknown'}\nLatest: ${check.latestVersion}\n${check.updateAvailable ? 'A user-local update is available.' : 'Portable UMU is up to date.'}`;
     updateStatusLabels.umu.set_label(check.message ?? (check.updateAvailable ? `Update available: ${check.latestVersion}` : `Up to date: ${check.latestVersion}`));
-    setNotice(umuNotice, `UMU ${check.latestVersion} is available.`, check.updateAvailable);
+    setUpdateIndicator('umu', check.updateAvailable ? 'Update available' : '');
     umuUpdateButton.set_visible(check.updateAvailable);
 }
 
@@ -565,7 +561,7 @@ function showDriverCheck(check) {
     const summary = updates ? check.plan ? 'NVIDIA driver updates are available.' : 'NVIDIA updates are available. Update using your distro tools.' :
         'NVIDIA driver setup needs attention.';
     updateStatusLabels.driver.set_label(updates || missing || install ? summary : check.message);
-    setNotice(driverNotice, summary, updates || missing || install, missing && !check.plan);
+    setUpdateIndicator('driver', updates ? 'Update available' : install ? 'Install available' : missing ? 'Needs attention' : '');
     setButtonLabel(driverUpdateButton, install ? 'Install' : 'Update');
     driverUpdateButton.set_visible(Boolean(check.plan) && (updates || install || missing));
 }
@@ -574,22 +570,19 @@ function showCheckFailure(kind, error) {
     const message = error.message ?? String(error);
     console.error(message);
     updateStatusLabels[kind].set_label('Check failed. View details.');
+    setUpdateIndicator(kind, 'Check failed');
     if (kind === 'launcher') {
         launcherDetails = `Launcher update check failed: ${message}`;
         launcherUpdateButton.set_visible(false);
-        setNotice(launcherNotice, 'Launcher update check failed. View details.', true, true);
     } else if (kind === 'proton') {
         protonDetails = `Proton update check failed: ${message}`;
         protonUpdateButton.set_visible(false);
-        setNotice(protonNotice, 'Proton update check failed. View details.', true, true);
     } else if (kind === 'umu') {
         umuDetails = `UMU update check failed: ${message}`;
         umuUpdateButton.set_visible(false);
-        setNotice(umuNotice, 'UMU update check failed. View details.', true, true);
     } else {
         driverDetails = `NVIDIA update check failed: ${message}`;
         driverUpdateButton.set_visible(false);
-        setNotice(driverNotice, 'NVIDIA update check failed. View details.', true, true);
     }
 }
 
@@ -603,25 +596,6 @@ function showUpdateDetails(kind) {
     });
     dialog.connect('response', () => dialog.destroy());
     dialog.present();
-}
-
-function updateNotice(operation, kind) {
-    const bar = new Gtk.InfoBar({show_close_button: true, revealed: false, visible: false});
-    const row = new Gtk.Box({spacing: 8});
-    const label = new Gtk.Label({xalign: 0, wrap: true, hexpand: true});
-    const action = button('Update', operation);
-    const details = new Gtk.Button({icon_name: 'dialog-information-symbolic', tooltip_text: 'View update details'});
-    details.update_property([Gtk.AccessibleProperty.LABEL], ['View update details']);
-    details.connect('clicked', () => showUpdateDetails(kind));
-    row.append(label);
-    row.append(action);
-    row.append(details);
-    bar.add_child(row);
-    bar.connect('response', () => {
-        bar.set_revealed(false);
-        bar.set_visible(false);
-    });
-    return {bar, label, action};
 }
 
 async function checkUpdates(nested = false) {
@@ -641,10 +615,10 @@ async function checkUpdates(nested = false) {
     driverDetails = 'Checking NVIDIA graphics and distro packages...';
     for (const label of Object.values(updateStatusLabels))
         label.set_label('Checking...');
-    setNotice(protonNotice, '', false);
-    setNotice(launcherNotice, '', false);
-    setNotice(umuNotice, '', false);
-    setNotice(driverNotice, '', false);
+    for (const kind of Object.keys(updateIndicators))
+        setUpdateIndicator(kind, '');
+    for (const action of [launcherUpdateButton, protonUpdateButton, umuUpdateButton, driverUpdateButton])
+        action.set_visible(false);
     app.hold();
     refresh();
     try {
@@ -678,7 +652,7 @@ async function checkUpdates(nested = false) {
         publishUpdateNotifications(app, protonCheck, driverCheck, notified, Boolean(preview), umuCheck, launcherCheck);
         if (standalone && !preview)
             report([launcherCheck, protonCheck, umuCheck, driverCheck].every(Boolean) ?
-                'Update checks complete.' : 'Some update checks failed. See the notices for details.');
+                'Update checks complete.' : 'Some update checks failed. See Updates for details.');
     } finally {
         checkingUpdates = false;
         refresh();
@@ -1535,7 +1509,7 @@ function actionRow(title, description, icon, kind) {
     const actions = new Gtk.Box({spacing: 6, valign: Gtk.Align.CENTER});
     content.append(actions);
     row.set_child(content);
-    return {row, labels, actions};
+    return {row, labels, actions, image};
 }
 
 function sectionTitle(label) {
@@ -1695,6 +1669,10 @@ app.connect('activate', () => {
             padding: 2px 8px;
             font-weight: bold;
         }
+        .launcher-update-indicator {
+            color: #c01c28;
+            font-weight: bold;
+        }
         .launcher-version {
             padding: 3px 8px;
             border-radius: 12px;
@@ -1792,28 +1770,36 @@ app.connect('activate', () => {
     updatesSection.heading.append(badgeSpace);
     const updatesOverlay = new Gtk.Overlay({child: updatesSection.group});
     updatesOverlay.add_overlay(versionBadge);
-    for (const [kind, title] of [['launcher', 'Linux WoW Launcher'], ['proton', 'Proton-CachyOS'],
-        ['umu', 'UMU'], ['driver', 'NVIDIA drivers']]) {
+    const updateButtons = {};
+    const updateImages = {};
+    const iconDirectory = Gio.File.new_for_uri(import.meta.url).get_parent().get_parent().get_child('data');
+    for (const [kind, title, operation, icon] of [['launcher', 'Linux WoW Launcher', updateLauncher, `${APP_ID}.svg`],
+        ['proton', 'Proton-CachyOS', updateProton, 'proton.png'], ['umu', 'UMU', updateUmu, 'umu.svg'],
+        ['driver', 'NVIDIA drivers', updateDriver, 'nvidia.svg']]) {
         const row = actionRow(title, 'Not checked yet.', 'software-update-available-symbolic');
+        const iconFile = iconDirectory.get_child(icon);
+        Gdk.Texture.new_from_file(iconFile);
+        row.image.set_from_gicon(new Gio.FileIcon({file: iconFile}));
+        updateImages[kind] = {image: row.image, file: iconFile};
         updateStatusLabels[kind] = row.labels.get_last_child();
+        const indicator = new Gtk.Label({visible: false, wrap: true, xalign: 1, valign: Gtk.Align.CENTER});
+        indicator.add_css_class('launcher-update-indicator');
+        updateIndicators[kind] = indicator;
+        row.actions.append(indicator);
+        const action = button('Update', operation);
+        action.set_visible(false);
+        updateButtons[kind] = action;
+        row.actions.append(action);
         const details = new Gtk.Button({icon_name: 'dialog-information-symbolic', tooltip_text: `View ${title} update details`});
         details.update_property([Gtk.AccessibleProperty.LABEL], [`View ${title} update details`]);
         details.connect('clicked', () => showUpdateDetails(kind));
         row.actions.append(details);
         updatesSection.list.append(row.row);
     }
-    launcherNotice = updateNotice(updateLauncher, 'launcher');
-    protonNotice = updateNotice(updateProton, 'proton');
-    umuNotice = updateNotice(updateUmu, 'umu');
-    driverNotice = updateNotice(updateDriver, 'driver');
-    launcherUpdateButton = launcherNotice.action;
-    protonUpdateButton = protonNotice.action;
-    umuUpdateButton = umuNotice.action;
-    driverUpdateButton = driverNotice.action;
-    for (const notice of [launcherNotice, protonNotice, umuNotice, driverNotice]) {
-        updatesSection.group.append(notice.bar);
-        interactiveAreas.push(notice.bar);
-    }
+    launcherUpdateButton = updateButtons.launcher;
+    protonUpdateButton = updateButtons.proton;
+    umuUpdateButton = updateButtons.umu;
+    driverUpdateButton = updateButtons.driver;
     pages.updates.content.append(updatesOverlay);
     const wineSection = preferencesGroup('Wine / Proton', 'Manage the shared Windows session used by this launcher.');
     wineSection.heading.append(makeVersionBadge());
@@ -2136,9 +2122,14 @@ app.connect('activate', () => {
                 throw new Error('The selected sidebar page must reopen when the split view is collapsed.');
             splitView.set_collapsed(false);
             sidebar.select_row(sidebar.get_row_at_index(preview ? 2 : 0));
-            if ([launcherNotice, protonNotice, umuNotice, driverNotice].some(notice => !notice.bar.is_ancestor(updatesSection.group)) ||
-                Object.keys(updateStatusLabels).length !== 4)
-                throw new Error('The Updates section must contain all update notices and statuses.');
+            if (Object.keys(updateStatusLabels).length !== 4 ||
+                Object.entries(updateIndicators).some(([kind, indicator]) =>
+                    !indicator.is_ancestor(updatesSection.list) ||
+                    indicator.get_parent() !== updateButtons[kind].get_parent() ||
+                    updateStatusLabels[kind].get_parent().get_parent() !== indicator.get_parent().get_parent() ||
+                    !updateImages[kind].image.get_gicon()?.get_file().equal(updateImages[kind].file) ||
+                    updateImages[kind].image.get_pixel_size() !== 24))
+                throw new Error('Each update indicator and action must be in its corresponding status row.');
             if (!preview && Object.values(updateStatusLabels).some(label => label.get_label() !== 'Not checked yet.'))
                 throw new Error('All update statuses must show when they have not been checked.');
             for (const section of [updatesSection, wineSection, battleNetSection, gameSection, externalSection, troubleshooting]) {
@@ -2364,17 +2355,15 @@ app.connect('activate', () => {
                 refresh();
                 const fixture = notificationPreview('proton');
                 showProtonCheck(fixture.proton);
-                if (!protonNotice.bar.get_revealed() || !updateStatusLabels.proton.get_label().includes('Update available') ||
+                if (!updateIndicators.proton.get_visible() || updateIndicators.proton.get_label() !== 'Update available' ||
+                    !protonUpdateButton.get_visible() || !updateStatusLabels.proton.get_label().includes('Update available') ||
                     !updatesBadge.get_visible() || updatesBadge.get_label() !== '1' || !updatesSidebarRow.has_css_class('updates-pending'))
-                    throw new Error('Proton update notice did not appear.');
-                protonNotice.bar.emit('response', Gtk.ResponseType.CLOSE);
-                if (protonNotice.bar.get_visible() || !updateStatusLabels.proton.get_label().includes('Update available') ||
-                    !updatesBadge.get_visible() || updatesBadge.get_label() !== '1')
-                    throw new Error('Dismissing an update notice must preserve its status.');
+                    throw new Error('Proton update indicator and action did not appear in its row.');
                 showProtonCheck({...fixture.proton, updateAvailable: false});
-                if (protonNotice.bar.get_visible() || !updateStatusLabels.proton.get_label().includes('Up to date') ||
+                if (updateIndicators.proton.get_visible() || protonUpdateButton.get_visible() ||
+                    !updateStatusLabels.proton.get_label().includes('Up to date') ||
                     updatesBadge.get_visible())
-                    throw new Error('Up-to-date Proton should not show an update notice.');
+                    throw new Error('Up-to-date Proton should not show an update indicator or action.');
                 app.lookup_action('uninstall').activate(null);
                 const windows = Gtk.Window.get_toplevels();
                 const uninstallDialog = Array.from({length: windows.get_n_items()}, (_, index) => windows.get_item(index))
@@ -2391,12 +2380,20 @@ app.connect('activate', () => {
                     (expectedCount > 0 && updatesBadge.get_label() !== String(expectedCount)) ||
                     updatesSidebarRow.has_css_class('updates-pending') !== (expectedCount > 0))
                     throw new Error('The Updates badge must count pending update categories, not errors or packages.');
-                if (launcherNotice.bar.get_visible() !== Boolean(preview.launcherError || preview.launcher?.updateAvailable))
-                    throw new Error('Unexpected launcher preview notice visibility.');
-                if (protonNotice.bar.get_visible() !== Boolean(preview.protonError || preview.proton.updateAvailable))
-                    throw new Error('Unexpected Proton preview notice visibility.');
-                if (umuNotice.bar.get_visible() !== Boolean(preview.umuError || preview.umu.updateAvailable))
-                    throw new Error('Unexpected UMU preview notice visibility.');
+                for (const [kind, result, error] of [['launcher', preview.launcher, preview.launcherError],
+                    ['proton', preview.proton, preview.protonError], ['umu', preview.umu, preview.umuError]]) {
+                    if (updateIndicators[kind].get_visible() !== Boolean(error || result?.updateAvailable) ||
+                        (error && updateIndicators[kind].get_label() !== 'Check failed') ||
+                        updateButtons[kind].get_visible() !== Boolean(!error && result?.updateAvailable))
+                        throw new Error(`Unexpected ${kind} preview update indicator or action.`);
+                }
+                const driver = preview.driver;
+                const driverAlert = preview.driverError || driver?.updates?.length ||
+                    driver?.plan?.onlyUpgrade === false || (driver?.hardware && (!driver.runningVersion || driver.advisory));
+                if (updateIndicators.driver.get_visible() !== Boolean(driverAlert) ||
+                    (preview.driverError && updateIndicators.driver.get_label() !== 'Check failed') ||
+                    driverUpdateButton.get_visible() !== Boolean(!preview.driverError && driver?.plan && driverAlert))
+                    throw new Error('Unexpected NVIDIA preview update indicator or action.');
                 if (preview.launcherError && !updateStatusLabels.launcher.get_label().includes('failed') ||
                     !preview.launcherError && !updateStatusLabels.launcher.get_label().includes(preview.launcher.updateAvailable ? 'Update available' : 'Up to date'))
                     throw new Error('Launcher status must reflect update check results.');
@@ -2864,8 +2861,10 @@ app.connect('activate', () => {
                             launcher.selfUpdate.check = async () => { throw new Error('simulated update check failure'); };
                             await checkUpdates();
                             if (progress.get_opacity() !== 0 || !applicationMenu.get_sensitive() ||
-                                status.get_label() !== 'Some update checks failed. See the notices for details.' ||
-                                !launcherNotice.bar.get_visible())
+                                status.get_label() !== 'Some update checks failed. See Updates for details.' ||
+                                !updateIndicators.launcher.get_visible() ||
+                                updateIndicators.launcher.get_label() !== 'Check failed' ||
+                                launcherUpdateButton.get_visible())
                                 throw new Error('Failed update checks must restore controls and show their failure.');
                             launcher.selfUpdate.check = async () => updateFixture.launcher;
                             await perform(async () => {
@@ -2958,14 +2957,14 @@ app.connect('activate', () => {
                     }
                 };
                 checkPicker().then(() => {
-                    print('GTK window, Windows copy picker and update notices verified.');
+                    print('GTK window, Windows copy picker and update indicators verified.');
                     app.quit();
                 }, error => {
                     logError(error);
                     imports.system.exit(1);
                 });
             } else {
-                print('GTK window, contextual menus and update notices verified.');
+                print('GTK window, contextual menus and update indicators verified.');
                 app.quit();
             }
             return GLib.SOURCE_REMOVE;

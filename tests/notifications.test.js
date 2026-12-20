@@ -164,7 +164,7 @@ try {
                 assert(driver.body.includes('distro system tools'), 'Arch toast must give advice, not offer an automatic update');
         }
     }
-    print('Native system toasts and in-app notice previews verified.');
+    print('Native system toasts and in-app update indicator previews verified.');
 } catch (error) {
     failed = true;
     logError(error);

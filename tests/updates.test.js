@@ -121,6 +121,12 @@ try {
         for (const name of ['battlenet', 'wow-retail', 'wow-forever', 'wow-classic'])
             assert(GLib.file_test(`${app}/data/${name}.png`, GLib.FileTest.EXISTS),
                 `Update must install bundled ${name} artwork`);
+        for (const name of ['umu', 'nvidia'])
+            assert(GLib.file_test(`${app}/data/${name}.svg`, GLib.FileTest.EXISTS),
+                `Update must install bundled ${name} artwork`);
+        for (const name of ['proton.png', 'ATTRIBUTION.txt'])
+            assert(GLib.file_test(`${app}/data/${name}`, GLib.FileTest.EXISTS),
+                `Update must install ${name}`);
         assert(!(await self.check()).updateAvailable, 'Installed release must not be offered again');
         GLib.file_set_contents(`${app}/VERSION`, 'v10\n');
         assert(!(await self.check()).updateAvailable, 'An older release must not replace a newer source installation');

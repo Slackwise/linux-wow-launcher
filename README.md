@@ -89,7 +89,7 @@ Each page uses grouped lists, symbolic icons, and contextual action menus;
 a compact status bar remains visible at the bottom.
 It follows the system's light, dark and high-contrast preferences. The sidebar
 collapses on narrow windows; the resizable window has no maximize button and
-scrolls as more clients or update notices appear. If an existing installation
+scrolls as more clients or update results appear. If an existing installation
 was updated without libadwaita, rerun the installer to add the missing dependency.
 
 Application rows use the bundled Battle.net, Archon, CurseForge, and known WoW
@@ -311,13 +311,13 @@ copy, not a development checkout. As with the installer, the digest verifies
 integrity, not an independent publisher signature.
 
 The **Updates** page shows the status of each check, including
-checks not yet run, available updates and failures. Compact, dismissible notices
-in the section provide update actions; dismissing one does not remove its status.
+checks not yet run, available updates and failures. Indicators and update
+actions appear on the right of their corresponding rows.
 Its sidebar badge counts update categories (launcher, Proton, UMU, and NVIDIA),
 not individual packages or check failures. If a later check fails, the last known
 pending count is kept until that category is checked successfully.
-**Details** opens the full result; **Application menu > View update details** remains
-available after dismissal. Proton and portable UMU updates require confirmation
+**Details** opens the full result; **Application menu > View update details** is
+also available. Proton and portable UMU updates require confirmation
 and stay user-local. Older Proton versions and game files stay. Portable UMU
 installed before version tracking was added is offered a refresh because its
 version is unknown. A system `umu-run` is managed by its package manager instead
@@ -526,7 +526,7 @@ retains its own distro-specific dependency setup.
 
 ### Hidden notification previews
 
-From the repository, preview actual desktop toasts and in-app notices:
+From the repository, preview actual desktop toasts and in-app update indicators:
 
 ```sh
 gjs -m src/main.js --test-update-notifications=ubuntu
@@ -555,7 +555,15 @@ Third-party applications and artwork retain their own licenses and are not
 covered by this repository's license. This disclaimer does not grant permission
 to use or redistribute third-party assets.
 
-Battle.net, Archon, and WoW icons are bundled in releases. Other third-party UI and
-desktop shortcut icons come from user-installed software and are stored locally.
+Battle.net, Archon, CurseForge, and WoW icons are bundled in releases. Other
+desktop shortcut icons may come from user-installed software and are stored locally.
+The Updates page uses a cropped Proton logo attributed to Valve Software and
+CodeWeavers by [Wikimedia Commons](https://commons.wikimedia.org/wiki/File:ProtonLogo.jpg),
+under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+The NVIDIA artwork is from
+[Simple Icons](https://github.com/simple-icons/simple-icons), distributed under
+[CC0 1.0](https://github.com/simple-icons/simple-icons/blob/develop/LICENSE.md);
+the color was added here. The UMU monogram is custom, not an official logo.
+See [data/ATTRIBUTION.txt](data/ATTRIBUTION.txt) for artwork attribution.
 
 See [LICENSE](LICENSE) for this repository's license.

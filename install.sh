@@ -136,7 +136,7 @@ else
     source_dir="$temporary/linux-wow-launcher"
 fi
 for required in src/main.js src/core.js bin/linux-wow-launcher scripts/install-desktop.js \
-    data/io.github.Slackwise.LinuxWoWLauncher.svg data/battlenet.png data/archon.png \
+    data/io.github.Slackwise.LinuxWoWLauncher.svg data/proton.png data/ATTRIBUTION.txt data/umu.svg data/nvidia.svg data/battlenet.png data/archon.png \
     data/wow-retail.png data/wow-forever.png data/wow-classic.png; do
     if [[ ! -f "$source_dir/$required" ]]; then
         error "Application source is incomplete: $source_dir/$required"
@@ -153,8 +153,9 @@ install -m 644 "$source_dir/src/"*.js "$root/app/src/"
 install -m 644 "$source_dir/src/distros/"*.js "$root/app/src/distros/"
 install -m 755 "$source_dir/bin/linux-wow-launcher" "$HOME/.local/bin/linux-wow-launcher"
 install -m 644 "$source_dir/LICENSE" "$root/app/LICENSE"
-install -m 644 "$source_dir/data/io.github.Slackwise.LinuxWoWLauncher.svg" "$root/app/data/"
+install -m 644 "$source_dir/data/"*.svg "$root/app/data/"
 install -m 644 "$source_dir/data/"*.png "$root/app/data/"
+install -m 644 "$source_dir/data/ATTRIBUTION.txt" "$root/app/data/"
 install -m 644 "$source_dir/scripts/install-desktop.js" "$root/app/scripts/"
 if [[ -f "$source_dir/VERSION" ]]; then
     install -m 644 "$source_dir/VERSION" "$root/app/VERSION"
