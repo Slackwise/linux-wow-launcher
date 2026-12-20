@@ -6,7 +6,7 @@ import {authorization} from './system.js';
 import {CurseForge} from './curseforge.js';
 import {SelfUpdate} from './self-update.js';
 import {WindowsDrives} from './windows-drives.js';
-import {extractWindowsIcon} from './windows-icons.js';
+import {decodeWindowsIcon, extractWindowsIcon} from './windows-icons.js';
 import {GameProcesses, identity as fileIdentity} from './game-processes.js';
 import {mergeBattleNetProductDatabases} from './battlenet-registration.js';
 
@@ -1600,13 +1600,7 @@ export class Launcher {
                     const bytes = extractWindowsIcon(executable);
                     if (!bytes)
                         throw new Error('No Windows icon resource found');
-                    const loader = GdkPixbuf.PixbufLoader.new_with_type('ico');
-                    loader.write(bytes);
-                    loader.close();
-                    const pixbuf = loader.get_pixbuf();
-                    if (!pixbuf)
-                        throw new Error('Windows icon could not be decoded');
-                    shortcutIcon = this.cacheIcon(kind, pixbuf);
+                    shortcutIcon = this.cacheIcon(kind, decodeWindowsIcon(bytes));
                 }
             } catch (error) {
                 warnings.push(`${label}: ${error.message}`);

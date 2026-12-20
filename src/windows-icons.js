@@ -1,7 +1,40 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import GdkPixbuf from 'gi://GdkPixbuf';
 
 const MAX_ICON_BYTES = 16 * 1024 * 1024;
+
+export function decodeWindowsIcon(bytes) {
+    const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (bytes.length < 6 || data.getUint16(0, true) !== 0 || data.getUint16(2, true) !== 1)
+        throw new Error('Invalid Windows icon.');
+    const count = data.getUint16(4, true);
+    if (!count || count > 256 || bytes.length < 6 + count * 16)
+        throw new Error('Invalid Windows icon directory.');
+    const pngSignature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    let png = null;
+    let largest = 0;
+    for (let i = 0; i < count; i++) {
+        const entry = 6 + i * 16;
+        const length = data.getUint32(entry + 8, true);
+        const offset = data.getUint32(entry + 12, true);
+        if (offset < 6 + count * 16 || offset + length > bytes.length)
+            throw new Error('Invalid Windows icon bounds.');
+        const area = (bytes[entry] || 256) * (bytes[entry + 1] || 256);
+        if (length >= pngSignature.length && area > largest &&
+            pngSignature.every((byte, index) => bytes[offset + index] === byte)) {
+            png = bytes.subarray(offset, offset + length);
+            largest = area;
+        }
+    }
+    const loader = GdkPixbuf.PixbufLoader.new_with_type(png ? 'png' : 'ico');
+    loader.write(png ?? bytes);
+    loader.close();
+    const pixbuf = loader.get_pixbuf();
+    if (!pixbuf)
+        throw new Error('Windows icon could not be decoded');
+    return pixbuf;
+}
 
 export function extractWindowsIcon(filename) {
     const file = Gio.File.new_for_path(filename);
